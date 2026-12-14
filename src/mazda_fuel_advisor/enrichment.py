@@ -1,0 +1,320 @@
+"""Async post-trip USGS 3DEP elevation and Open-Meteo/NWS weather enrichment."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from datetime import datetime, timedelta, timezone
+from typing import Protocol, Sequence
+
+import httpx
+
+from mazda_fuel_advisor.config import AppConfig
+from mazda_fuel_advisor.db import FuelAdvisorStore
+from mazda_fuel_advisor.models import (
+    TelemetryReading,
+    TripEnrichmentResult,
+    WeatherObservation,
+    ensure_utc,
+)
+from mazda_fuel_advisor.trip_analytics import segment_trips_and_cycles
+
+
+class ElevationProvider(Protocol):
+    """Seam for fetching ground elevation (meters) at a WGS84 coordinate."""
+
+    async def get_elevation_m(self, lat: float, lon: float) -> float | None: ...
+
+
+class WeatherProvider(Protocol):
+    """Seam for fetching hourly weather observations for historical trip enrichment."""
+
+    async def get_hourly_weather(
+        self, hour_utc: datetime, lat: float, lon: float, station_or_grid: str
+    ) -> WeatherObservation | None: ...
+
+
+class UsgsEpqsElevationAdapter:
+    """Public-domain USGS 3DEP Elevation Point Query Service (EPQS) adapter."""
+
+    def __init__(self, http_client: httpx.AsyncClient | None = None) -> None:
+        self._http_client = http_client
+
+    async def get_elevation_m(self, lat: float, lon: float) -> float | None:
+        url = "https://epqs.nationalmap.gov/v1/json"
+        params = {
+            "x": f"{lon:.6f}",
+            "y": f"{lat:.6f}",
+            "wkid": "4326",
+            "units": "Meters",
+            "includeDate": "false",
+        }
+        if self._http_client is not None:
+            resp = await self._http_client.get(url, params=params, timeout=5.0)
+        else:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.get(url, params=params)
+        resp.raise_for_status()
+        data = resp.json()
+        raw_val = data.get("value")
+        if raw_val is None:
+            return None
+        val = float(raw_val)
+        return val if math.isfinite(val) and val > -1000.0 else None
+
+
+class OpenMeteoNwsWeatherAdapter:
+    """CC BY 4.0 Open-Meteo ERA5 + optional public-domain NOAA NWS station adapter."""
+
+    def __init__(
+        self,
+        nws_station: str = "",
+        user_agent: str = "obd2-spyware/0.3 (local telemetry enrichment)",
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._nws_station = nws_station
+        self._user_agent = user_agent
+        self._http_client = http_client
+
+    async def _fetch_nws_latest(self, hour_utc: datetime) -> WeatherObservation | None:
+        url = f"https://api.weather.gov/stations/{self._nws_station}/observations/latest"
+        headers = {"User-Agent": self._user_agent, "Accept": "application/geo+json"}
+        if self._http_client is not None:
+            resp = await self._http_client.get(url, headers=headers, timeout=5.0)
+        else:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.get(url, headers=headers)
+        resp.raise_for_status()
+        props = resp.json().get("properties") or {}
+        temp_c = (props.get("temperature") or {}).get("value")
+        wind_mps = (props.get("windSpeed") or {}).get("value")
+        wind_dir = (props.get("windDirection") or {}).get("value")
+        precip_m = (props.get("precipitationLastHour") or {}).get("value")
+        return WeatherObservation(
+            hour_utc=hour_utc,
+            station_or_grid=self._nws_station,
+            temp_c=float(temp_c) if temp_c is not None else None,
+            precip_mm=float(precip_m) * 1000.0 if precip_m is not None else 0.0,
+            wind_kph=float(wind_mps) * 3.6 if wind_mps is not None else None,
+            wind_dir_deg=float(wind_dir) if wind_dir is not None else None,
+            source=f"nws_{self._nws_station.lower()}",
+        )
+
+    async def get_hourly_weather(
+        self, hour_utc: datetime, lat: float, lon: float, station_or_grid: str
+    ) -> WeatherObservation | None:
+        hour = ensure_utc(hour_utc).replace(minute=0, second=0, microsecond=0)
+        now_utc = datetime.now(timezone.utc)
+        if self._nws_station and (now_utc - hour) <= timedelta(hours=2):
+            try:
+                obs = await self._fetch_nws_latest(hour)
+                if obs is not None and obs.temp_c is not None:
+                    return obs
+            except Exception:
+                pass
+
+        day_str = hour.date().isoformat()
+        url = "https://archive-api.open-meteo.com/v1/archive"
+        params = {
+            "latitude": f"{lat:.4f}",
+            "longitude": f"{lon:.4f}",
+            "start_date": day_str,
+            "end_date": day_str,
+            "hourly": "temperature_2m,precipitation,windspeed_10m,winddirection_10m",
+            "timezone": "UTC",
+        }
+        if self._http_client is not None:
+            resp = await self._http_client.get(url, params=params, timeout=8.0)
+        else:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.get(url, params=params)
+        resp.raise_for_status()
+        hourly = resp.json().get("hourly") or {}
+        times: list[str] = hourly.get("time") or []
+        target_key = hour.strftime("%Y-%m-%dT%H:00")
+        if target_key not in times:
+            return None
+        idx = times.index(target_key)
+
+        def _at(key: str) -> float | None:
+            arr = hourly.get(key) or []
+            if idx >= len(arr) or arr[idx] is None:
+                return None
+            return float(arr[idx])
+
+        return WeatherObservation(
+            hour_utc=hour,
+            station_or_grid=station_or_grid,
+            temp_c=_at("temperature_2m"),
+            precip_mm=_at("precipitation"),
+            wind_kph=_at("windspeed_10m"),
+            wind_dir_deg=_at("winddirection_10m"),
+            source="open_meteo",
+        )
+
+
+async def enrich_trip(
+    trip_start_utc: datetime,
+    telemetry: Sequence[TelemetryReading],
+    store: FuelAdvisorStore,
+    elevation_provider: ElevationProvider,
+    weather_provider: WeatherProvider,
+    station_or_grid: str = "default_grid",
+) -> TripEnrichmentResult:
+    """Enrich a completed trip with cached USGS 3DEP elevation climb and hourly weather."""
+    sorted_tel = sorted(telemetry, key=lambda r: r.timestamp)
+    cache_hits = 0
+    fetched = 0
+    failed = 0
+
+    point_cells: list[tuple[int, int] | None] = []
+    cached_by_cell: dict[tuple[int, int], float | None] = {}
+    missing_cells: dict[tuple[int, int], tuple[float, float]] = {}
+
+    for pt in sorted_tel:
+        if pt.lat == 0.0 and pt.lon == 0.0:
+            point_cells.append(None)
+            continue
+        cell_key = (round(pt.lat * 10000), round(pt.lon * 10000))
+        point_cells.append(cell_key)
+        if cell_key in cached_by_cell:
+            cache_hits += 1
+            continue
+        cached_m = store.get_cached_elevation(pt.lat, pt.lon)
+        if cached_m is not None:
+            cached_by_cell[cell_key] = cached_m
+            cache_hits += 1
+        elif cell_key in missing_cells:
+            cache_hits += 1
+        else:
+            missing_cells[cell_key] = (pt.lat, pt.lon)
+
+    if missing_cells:
+        sem = asyncio.Semaphore(10)
+
+        async def _fetch_cell(
+            ck: tuple[int, int], lat: float, lon: float
+        ) -> tuple[tuple[int, int], float, float, float | None]:
+            async with sem:
+                try:
+                    elev_m = await elevation_provider.get_elevation_m(lat, lon)
+                except Exception:
+                    elev_m = None
+                return (ck, lat, lon, elev_m)
+
+        results = await asyncio.gather(
+            *(_fetch_cell(ck, lat, lon) for ck, (lat, lon) in missing_cells.items())
+        )
+        for ck, lat, lon, elev_m in results:
+            if elev_m is not None:
+                store.upsert_cached_elevation(lat, lon, elev_m)
+                cached_by_cell[ck] = elev_m
+                fetched += 1
+            else:
+                cached_by_cell[ck] = None
+                failed += 1
+
+    elevations: list[float | None] = [
+        cached_by_cell.get(ck) if ck is not None else None for ck in point_cells
+    ]
+
+    climb_m = 0.0
+    descent_m = 0.0
+    prev_elev: float | None = None
+    for elev in elevations:
+        if elev is None:
+            continue
+        if prev_elev is not None:
+            dh = elev - prev_elev
+            if dh > 0.5:
+                climb_m += dh
+            elif dh < -0.5:
+                descent_m += abs(dh)
+        prev_elev = elev
+
+    hour_utc = ensure_utc(trip_start_utc).replace(minute=0, second=0, microsecond=0)
+    wx = store.get_cached_weather(hour_utc, station_or_grid)
+    wx_cache_hit = wx is not None
+    if wx is None and sorted_tel:
+        anchor = next((p for p in sorted_tel if not (p.lat == 0.0 and p.lon == 0.0)), None)
+        if anchor is not None:
+            try:
+                wx = await weather_provider.get_hourly_weather(
+                    hour_utc, anchor.lat, anchor.lon, station_or_grid
+                )
+            except Exception:
+                wx = None
+            if wx is not None:
+                store.upsert_cached_weather(wx)
+
+    return TripEnrichmentResult(
+        trip_start_utc=ensure_utc(trip_start_utc),
+        points_total=len(sorted_tel),
+        elevation_cache_hits=cache_hits,
+        elevation_fetched=fetched,
+        elevation_failed=failed,
+        climb_meters=round(climb_m, 2),
+        descent_meters=round(descent_m, 2),
+        weather_cache_hit=wx_cache_hit,
+        weather=wx,
+    )
+
+
+async def enrich_recent_trips(
+    store: FuelAdvisorStore,
+    config: AppConfig,
+    days: int = 30,
+    elevation_provider: ElevationProvider | None = None,
+    weather_provider: WeatherProvider | None = None,
+    home_geofence: tuple[float, float, float] | None = None,
+    as_of: datetime | None = None,
+) -> list[TripEnrichmentResult]:
+    """Enrich all recent GPS-tagged trips with cached USGS 3DEP elevation and weather."""
+    now_utc = ensure_utc(as_of or datetime.now(timezone.utc))
+    since = now_utc - timedelta(days=max(1, days))
+    telemetry = store.get_telemetry_between(since, now_utc, include_stale=False)
+    if not telemetry:
+        return []
+
+    samples = store.get_companion_samples_between(since, now_utc)
+    trips = segment_trips_and_cycles(
+        telemetry=telemetry,
+        companion_samples=samples,
+        home_geofence=home_geofence,
+        config=config,
+    )
+    if not trips:
+        return []
+
+    results: list[TripEnrichmentResult] = []
+    if elevation_provider is not None and weather_provider is not None:
+        for t in trips:
+            pts = [p for p in telemetry if t.start_utc <= p.timestamp <= t.end_utc]
+            if any(not (p.lat == 0.0 and p.lon == 0.0) for p in pts):
+                results.append(
+                    await enrich_trip(
+                        trip_start_utc=t.start_utc,
+                        telemetry=pts,
+                        store=store,
+                        elevation_provider=elevation_provider,
+                        weather_provider=weather_provider,
+                    )
+                )
+        return results
+
+    async with httpx.AsyncClient(timeout=8.0) as client:
+        elev_adapter = elevation_provider or UsgsEpqsElevationAdapter(http_client=client)
+        wx_adapter = weather_provider or OpenMeteoNwsWeatherAdapter(http_client=client)
+        for t in trips:
+            pts = [p for p in telemetry if t.start_utc <= p.timestamp <= t.end_utc]
+            if any(not (p.lat == 0.0 and p.lon == 0.0) for p in pts):
+                results.append(
+                    await enrich_trip(
+                        trip_start_utc=t.start_utc,
+                        telemetry=pts,
+                        store=store,
+                        elevation_provider=elev_adapter,
+                        weather_provider=wx_adapter,
+                    )
+                )
+    return results

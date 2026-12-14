@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">obd2 spyware</string>
+    <string name="notification_listener_label">obd2 spyware (Uber Driver Events)</string>
+</resources>

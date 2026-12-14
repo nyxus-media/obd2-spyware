@@ -1,0 +1,49 @@
+[project]
+name = "mazda-fuel-advisor"
+version = "0.1.0"
+description = "Real-time fuel telemetry ingestion, route gas-stop advisor, push alerts, and MCP server for a 2024 Mazda3."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "pyyaml>=6.0",
+    "httpx>=0.28",
+    "mcp>=1.2",
+    "tzdata>=2024.2",
+    "pypdf>=5.0",
+]
+
+[project.optional-dependencies]
+sheets = [
+    "gspread>=6.1",
+    "google-auth>=2.35",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+]
+
+[project.scripts]
+mazda-fuel-server = "mazda_fuel_advisor.server:main"
+mazda-fuel-mcp = "mazda_fuel_advisor.mcp_server:main"
+mazda-fuel-import-earnings = "mazda_fuel_advisor.earnings_pipeline:cli_main"
+mazda-fuel-import-carscanner = "mazda_fuel_advisor.carscanner_csv:cli_main"
+mazda-fuel-sync-sheets = "mazda_fuel_advisor.sheets_sync:cli_sync_obd_main"
+mazda-fuel-log-miles = "mazda_fuel_advisor.earnings_pipeline:cli_log_miles_main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mazda_fuel_advisor"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
