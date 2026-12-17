@@ -998,7 +998,8 @@ def build_idle_vs_start_rows(
     """Build the Idle vs. Start tab with observed rates, decision matrix formulas, and cycle log."""
     tz = ZoneInfo(tz_name)
     now_local = datetime.now(timezone.utc).astimezone(tz).strftime("%Y-%m-%d %H:%M %Z")
-    excess_source = idle_analysis.get("warm_restart_excess_source", "observed")
+    excess_source = idle_analysis.get("warm_restart_excess_source", "benchmark_skyactiv_25l")
+    starter_wear = round(float(idle_analysis.get("starter_wear_cost_usd", 0.015)), 4)
     rows: list[list[Any]] = [
         ["Mazda3 Skyactiv-G 2.5L: Idle vs. Restart Analysis", "", f"Last Synced: {now_local}"],
         [],
@@ -1008,29 +1009,32 @@ def build_idle_vs_start_rows(
         ["Overall Idle Burn Rate", round(float(idle_analysis.get("overall_idle_gph", 0.0)), 4), "gal/hr"],
         ["Avg Gas Price", round(float(idle_analysis.get("avg_gas_price_usd", 0.0)), 3), "$/gal (recent refuels)"],
         ["Warm Idle Cost", "=B4*B7", "$/hr"],
-        ["Warm Restart Excess Burn", round(float(idle_analysis.get("warm_restart_excess_gal", 0.0)), 6), f"gal/restart ({excess_source})"],
-        ["Warm Restart Cost", "=B9*B7", "$/restart"],
-        ["Break-Even Stop Duration", "=IFERROR(B9/(B4/3600),0)", "seconds (shut off if longer)"],
+        ["Warm Restart Fuel Penalty", round(float(idle_analysis.get("warm_restart_excess_gal", 0.0)), 6), f"gal/restart ({excess_source})"],
+        ["Warm Restart Fuel Cost", "=B9*B7", "$/restart (gas only)"],
+        ["Fuel-Only Break-Even", "=IFERROR(B9/(B4/3600),0)", "seconds (gas only; ignores starter wear)"],
+        ["Est. Starter & Battery Wear", starter_wear, "$/restart (editable assumption)"],
+        ["Total Restart Cost (Fuel + Wear)", "=B10+B12", "$/restart"],
+        ["Economic Break-Even", "=IFERROR(B13/(B8/3600),0)", "seconds (practical shut-off threshold)"],
         ["Cold-Start Penalty (median)", round(float(idle_analysis.get("cold_start_penalty_gal", 0.0)), 4), "gal/cold start"],
         ["Total Idle Fuel (Window)", round(float(idle_analysis.get("total_idle_gallons", 0.0)), 4), f"gal ({idle_analysis.get('total_idle_minutes', 0.0)} min)"],
-        ["Total Idle Cost (Window)", "=B13*B7", "$"],
+        ["Total Idle Cost (Window)", "=B16*B7", "$"],
         ["Total Fuel Burned (Window)", round(float(idle_analysis.get("total_fuel_gallons", 0.0)), 4), "gal (OBD2 MAF)"],
-        ["Idle Share of Total Fuel", "=IFERROR(B13/B15,0)", "% of fuel burned idling"],
+        ["Idle Share of Total Fuel", "=IFERROR(B16/B18,0)", "% of fuel burned idling"],
         [],
-        ["Stop-Duration Decision Matrix", "Idle Burn (gal)", "Idle Cost ($)", "Warm Restart Cost ($)", "Net Fuel Saved (gal)", "Net $ Saved / Stop", "Recommendation"],
+        ["Stop-Duration Decision Matrix", "Idle Burn (gal)", "Idle Cost ($)", "Restart Cost (Fuel+Wear $)", "Net Fuel Saved (gal)", "Net $ Saved / Stop", "Recommendation"],
     ]
     matrix_start = len(rows) + 1
-    for idx, secs in enumerate((10, 15, 30, 60, 120, 180, 300, 600, 900)):
+    for idx, secs in enumerate((10, 15, 30, 45, 60, 120, 180, 300, 600, 900)):
         r = matrix_start + idx
         rows.append(
             [
                 secs,
                 f"=($B$4/3600)*A{r}",
                 f"=B{r}*$B$7",
-                "=$B$10",
+                "=$B$13",
                 f"=B{r}-$B$9",
                 f"=C{r}-D{r}",
-                f'=IF(F{r}>0,"Shut Off","Keep Idling")',
+                f'=IF(F{r}>0,"Shut Off",IF(E{r}>0,"Keep Idling (wear > fuel)","Keep Idling"))',
             ]
         )
 
@@ -1286,9 +1290,10 @@ def build_analytics_dashboard_rows(
         ["30-Day Speed-Band MPG", "='Car Efficiency'!D6", "Car Efficiency"],
         ["Warm Idle Burn Rate (gal/hr)", "='Idle vs. Start'!B4", "Idle vs. Start"],
         ["Warm Idle Cost ($/hr)", "='Idle vs. Start'!B8", "Idle vs. Start"],
-        ["Warm Restart Break-Even (sec)", "='Idle vs. Start'!B11", "Shut off if stopped longer"],
-        ["Idle Share of Total Fuel (%)", "='Idle vs. Start'!B16", "Idle vs. Start"],
-        ["Total Idle Cost in Window ($)", "='Idle vs. Start'!B14", "Idle vs. Start"],
+        ["Fuel-Only Break-Even (sec)", "='Idle vs. Start'!B11", "Gas only (ignores starter wear)"],
+        ["Practical Economic Break-Even (sec)", "='Idle vs. Start'!B14", "Shut off if stopped longer (incl. wear)"],
+        ["Idle Share of Total Fuel (%)", "='Idle vs. Start'!B19", "Idle vs. Start"],
+        ["Total Idle Cost in Window ($)", "='Idle vs. Start'!B17", "Idle vs. Start"],
     ]
 
 

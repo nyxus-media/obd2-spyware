@@ -97,6 +97,7 @@ def test_compute_idle_vs_start_analysis_warm_and_cold_cycles(tmp_path: Path) -> 
                     rpm=700.0,
                     maf_gps=maf,
                     coolant_temp_c=82.0,
+                    run_time_sec=sec,
                     control_module_v=14.1,
                 )
             )
@@ -112,10 +113,74 @@ def test_compute_idle_vs_start_analysis_warm_and_cold_cycles(tmp_path: Path) -> 
         assert res["cold_idle_gph"] == pytest.approx(4.0 * 3600.0 / 39313.52, rel=1e-2)
         assert res["warm_restart_excess_source"] == "observed"
         # First-15s includes 0..15s at 4.8 g/s -> excess ~ 15.0s of warm idle
-        assert res["break_even_seconds"] == pytest.approx(15.0, abs=1.5)
+        assert res["fuel_break_even_seconds"] == pytest.approx(15.0, abs=1.5)
+        assert res["break_even_seconds"] == pytest.approx(res["fuel_break_even_seconds"])
+        assert res["economic_break_even_seconds"] > res["fuel_break_even_seconds"]
         assert len(res["cycles"]) == 2
         assert res["cycles"][0]["start_type"] == "Cold"
         assert res["cycles"][1]["start_type"] == "Warm"
+    finally:
+        store.close()
+
+
+def test_compute_idle_vs_start_ignores_ble_reconnects_and_delayed_connects(tmp_path: Path) -> None:
+    """Mid-drive BLE reconnects and post-crank delayed connects fall back to Skyactiv benchmark."""
+    store = FuelAdvisorStore(tmp_path / "ble_gap.db")
+    cfg = load_app_config("config.example.yaml")
+    try:
+        t0 = datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc)
+        store.record_refuel(
+            RefuelEvent(
+                timestamp=t0 - timedelta(hours=1),
+                gallons=10.0,
+                price_per_gal=3.50,
+                station="Costco",
+                odometer=1000.0,
+                is_full_tank=True,
+            )
+        )
+        # Warm cycle 1: delayed BLE connect (run_time_sec=12) at steady warm idle (maf=2.4)
+        for sec in (0, 20, 40):
+            store.record_telemetry(
+                TelemetryReading(
+                    timestamp=t0 + timedelta(seconds=sec),
+                    fuel_pct=80.0,
+                    lat=39.29,
+                    lon=-89.51,
+                    speed_mph=0.0,
+                    rpm=700.0,
+                    maf_gps=2.4,
+                    coolant_temp_c=82.0,
+                    run_time_sec=12 + sec,
+                )
+            )
+        # Warm cycle 2 (>60s later): mid-drive BLE dropout reconnect (run_time_sec=379)
+        t1 = t0 + timedelta(minutes=5)
+        for sec in (0, 20):
+            store.record_telemetry(
+                TelemetryReading(
+                    timestamp=t1 + timedelta(seconds=sec),
+                    fuel_pct=79.9,
+                    lat=39.29,
+                    lon=-89.51,
+                    speed_mph=0.0,
+                    rpm=700.0,
+                    maf_gps=2.4,
+                    coolant_temp_c=82.0,
+                    run_time_sec=379 + sec,
+                )
+            )
+
+        res = compute_idle_vs_start_analysis(
+            store=store, config=cfg, days=30, as_of=t1 + timedelta(minutes=5)
+        )
+        assert res["warm_restart_count"] == 1
+        assert res["ble_reconnect_count"] == 1
+        assert res["warm_restart_excess_source"] == "benchmark_skyactiv_25l"
+        assert res["warm_restart_excess_gal"] == pytest.approx(0.00065)
+        # 0.00065 / (0.2198 / 3600) = ~10.6 s
+        assert res["fuel_break_even_seconds"] == pytest.approx(10.6, abs=0.5)
+        assert res["economic_break_even_seconds"] > 45.0
     finally:
         store.close()
 
@@ -197,6 +262,10 @@ def test_eight_tab_row_builders_and_formulas() -> None:
     )
     flat_idle = "\n".join(str(c) for r in idle_rows for c in r)
     assert "Stop-Duration Decision Matrix" in flat_idle
+    assert "Fuel-Only Break-Even" in flat_idle
+    assert "Est. Starter & Battery Wear" in flat_idle
+    assert "Economic Break-Even" in flat_idle
+    assert "Keep Idling (wear > fuel)" in flat_idle
     assert '=IF(' in flat_idle
     assert "Shut Off" in flat_idle
 
@@ -223,7 +292,10 @@ def test_eight_tab_row_builders_and_formulas() -> None:
     dash_rows = build_analytics_dashboard_rows(tz_name="America/New_York")
     flat_dash = "\n".join(str(c) for r in dash_rows for c in r)
     assert "'Delivery Orders'" in flat_dash
-    assert "'Idle vs. Start'" in flat_dash
+    assert "'Idle vs. Start'!B11" in flat_dash
+    assert "'Idle vs. Start'!B14" in flat_dash
+    assert "'Idle vs. Start'!B17" in flat_dash
+    assert "'Idle vs. Start'!B19" in flat_dash
 
 
 class _FakeWorksheet:
