@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from datetime import datetime, timezone
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol, Sequence
 from zoneinfo import ZoneInfo
 
 from mazda_fuel_advisor.models import RefuelEvent, WeeklyEarningsReport, ensure_utc
@@ -605,7 +605,7 @@ class GoogleSheetsObdTelemetrySync:
         if batch_updates:
             trips_ws.batch_update(batch_updates)
         if to_append:
-            trips_ws.append_rows(to_append)
+            trips_ws.append_rows(to_append, table_range="A1:R1")
 
         dash_rows = build_obd_dashboard_rows(overview, efficiency, health, tz_name=tz_name)
         dash_ws.clear()
@@ -744,6 +744,758 @@ def cli_sync_obd_main(argv: list[str] | None = None) -> int:
         return 0
     finally:
         store.close()
+
+
+_DELIVERY_ORDERS_HEADERS = [
+    "Local Date",
+    "Local Time",
+    "Day",
+    "Day Type",
+    "Time Block",
+    "Season",
+    "Pickup Area",
+    "Dropoff Area",
+    "Base Fare ($)",
+    "Tip ($)",
+    "Total Payout ($)",
+    "Tip Share (%)",
+    "Stacked?",
+    "Pickup Source",
+    "Dropoff Source",
+    "Notes",
+    "Order Key (UTC)",
+]
+
+
+def build_delivery_orders_rows(
+    orders_payload: dict[str, Any],
+    tz_name: str = "America/New_York",
+) -> list[list[Any]]:
+    """Build rows for the Delivery Orders tab (never includes raw customer street addresses)."""
+    tz = ZoneInfo(tz_name)
+    rows: list[list[Any]] = [_DELIVERY_ORDERS_HEADERS]
+    for idx, order in enumerate(orders_payload.get("orders") or [], start=2):
+        local_dt = _local_dt(order["order_event_at"], tz)
+        day_abbr = local_dt.strftime("%a")
+        day_type = "Weekend" if local_dt.weekday() >= 5 else "Weekday"
+        rows.append(
+            [
+                local_dt.date().isoformat(),
+                local_dt.strftime("%H:%M"),
+                day_abbr,
+                day_type,
+                order.get("time_of_day_block") or "",
+                order.get("season") or "",
+                order.get("pickup_area") or "unassigned",
+                order.get("dropoff_area") or "unassigned",
+                round(float(order.get("base_fare_usd", 0.0)), 2),
+                round(float(order.get("tip_usd", 0.0)), 2),
+                f"=I{idx}+J{idx}",
+                f"=IFERROR(J{idx}/K{idx},0)",
+                "Yes" if order.get("is_stacked") else "No",
+                order.get("pickup_source") or "unassigned",
+                order.get("dropoff_source") or "unassigned",
+                order.get("manual_notes") or "",
+                str(order["order_event_at"]),
+            ]
+        )
+    return rows
+
+
+def build_tip_metrics_rows(
+    dropoff_analytics: dict[str, Any],
+    pickup_analytics: dict[str, Any],
+    tz_name: str = "America/New_York",
+) -> list[list[Any]]:
+    """Build the Tip Metrics tab with live block/season formula rollups and area breakdowns."""
+    tz = ZoneInfo(tz_name)
+    now_local = datetime.now(timezone.utc).astimezone(tz).strftime("%Y-%m-%d %H:%M %Z")
+    rows: list[list[Any]] = [
+        ["Uber Eats Tip Metrics by Delivery Area, Time-of-Day Block, and Season", "", f"Last Synced: {now_local}"],
+        [],
+        ["Live Rollup by Time-of-Day Block", "Orders", "Tipped Orders", "Tip Rate (%)", "Total Tips ($)", "Avg Tip ($)", "Avg Total ($)", "Tip Share (%)"],
+    ]
+    blocks = ("breakfast", "lunch", "afternoon", "dinner", "late_night", "overnight")
+    for r_offset, blk in enumerate(blocks):
+        r = 4 + r_offset
+        rows.append(
+            [
+                blk,
+                f"=COUNTIF('Delivery Orders'!$E$2:$E, A{r})",
+                f"=COUNTIFS('Delivery Orders'!$E$2:$E, A{r}, 'Delivery Orders'!$J$2:$J, \">0\")",
+                f"=IFERROR(C{r}/B{r},0)",
+                f"=SUMIF('Delivery Orders'!$E$2:$E, A{r}, 'Delivery Orders'!$J$2:$J)",
+                f"=IFERROR(E{r}/B{r},0)",
+                f"=IFERROR(SUMIF('Delivery Orders'!$E$2:$E, A{r}, 'Delivery Orders'!$K$2:$K)/B{r},0)",
+                f"=IFERROR(E{r}/SUMIF('Delivery Orders'!$E$2:$E, A{r}, 'Delivery Orders'!$K$2:$K),0)",
+            ]
+        )
+
+    rows.extend(
+        [
+            [],
+            ["Live Rollup by Season", "Orders", "Tipped Orders", "Tip Rate (%)", "Total Tips ($)", "Avg Tip ($)", "Avg Total ($)", "Tip Share (%)"],
+        ]
+    )
+    season_start = len(rows) + 1
+    for s_offset, s_name in enumerate(("winter", "spring", "summer", "fall")):
+        r = season_start + s_offset
+        rows.append(
+            [
+                s_name,
+                f"=COUNTIF('Delivery Orders'!$F$2:$F, A{r})",
+                f"=COUNTIFS('Delivery Orders'!$F$2:$F, A{r}, 'Delivery Orders'!$J$2:$J, \">0\")",
+                f"=IFERROR(C{r}/B{r},0)",
+                f"=SUMIF('Delivery Orders'!$F$2:$F, A{r}, 'Delivery Orders'!$J$2:$J)",
+                f"=IFERROR(E{r}/B{r},0)",
+                f"=IFERROR(SUMIF('Delivery Orders'!$F$2:$F, A{r}, 'Delivery Orders'!$K$2:$K)/B{r},0)",
+                f"=IFERROR(E{r}/SUMIF('Delivery Orders'!$F$2:$F, A{r}, 'Delivery Orders'!$K$2:$K),0)",
+            ]
+        )
+
+    bucket_headers = [
+        "Area",
+        "Time Block",
+        "Season",
+        "Orders",
+        "Tipped",
+        "Tip Rate (%)",
+        "Avg Tip ($)",
+        "Median Tip ($)",
+        "P75 Tip ($)",
+        "Total Tip ($)",
+        "Avg Base ($)",
+        "Avg Total ($)",
+        "Tip Share (%)",
+    ]
+
+    for title, payload in (
+        ("Dropoff Area x Block x Season", dropoff_analytics),
+        ("Pickup Area x Block x Season", pickup_analytics),
+    ):
+        rows.extend([[], [title], bucket_headers])
+        for b in payload.get("buckets") or []:
+            rows.append(
+                [
+                    b.get("area", ""),
+                    b.get("time_of_day_block", ""),
+                    b.get("season", ""),
+                    b.get("order_count", 0),
+                    b.get("tipped_order_count", 0),
+                    round(float(b.get("tip_rate_pct", 0.0)) / 100.0, 4),
+                    round(float(b.get("avg_tip_usd", 0.0)), 2),
+                    round(float(b.get("median_tip_usd", 0.0)), 2),
+                    round(float(b.get("p75_tip_usd", 0.0)), 2),
+                    round(float(b.get("total_tip_usd", 0.0)), 2),
+                    round(float(b.get("avg_base_fare_usd", 0.0)), 2),
+                    round(float(b.get("avg_total_payout_usd", 0.0)), 2),
+                    round(float(b.get("tip_share_pct", 0.0)) / 100.0, 4),
+                ]
+            )
+    return rows
+
+
+def build_shifts_and_weeks_rows(
+    earnings_summary: dict[str, Any],
+    tz_name: str = "America/New_York",
+) -> list[list[Any]]:
+    """Build weekly and per-shift P&L tables for the Shifts & Weeks tab."""
+    tz = ZoneInfo(tz_name)
+    rows: list[list[Any]] = [
+        ["Weekly Uber Eats P&L"],
+        [
+            "Week Start",
+            "Deliveries",
+            "Shifts",
+            "Active Hrs",
+            "Gross ($)",
+            "Base ($)",
+            "Tips ($)",
+            "OIP ($)",
+            "Tax Miles",
+            "Bookend Miles",
+            "Net Fuel ($)",
+            "Cash-Flow Net ($)",
+            "Net $/hr",
+            "Economic Net ($)",
+            "IRS Deduction ($)",
+            "Est. Tax Reserve ($)",
+            "Status",
+        ],
+    ]
+    shift_rows: list[list[Any]] = []
+    for rep in earnings_summary.get("reports") or []:
+        rows.append(
+            [
+                rep.get("week_start_local", ""),
+                rep.get("delivery_count", 0),
+                rep.get("shift_count", 0),
+                round(float(rep.get("active_hours", 0.0)), 2),
+                round(float(rep.get("gross_earnings_usd", 0.0)), 2),
+                round(float(rep.get("base_fare_usd", 0.0)), 2),
+                round(float(rep.get("tip_usd", 0.0)), 2),
+                round(float(rep.get("oip_insurance_usd", 0.0)), 2),
+                rep.get("tax_deductible_miles") if rep.get("tax_deductible_miles") is not None else "",
+                rep.get("shift_bookend_miles") if rep.get("shift_bookend_miles") is not None else "",
+                rep.get("net_fuel_cost_usd") if rep.get("net_fuel_cost_usd") is not None else "",
+                round(float(rep.get("cash_flow_net_usd", 0.0)), 2),
+                round(float(rep.get("cash_flow_net_per_hr", 0.0)), 2),
+                rep.get("economic_net_usd") if rep.get("economic_net_usd") is not None else "",
+                rep.get("irs_mileage_deduction_usd") if rep.get("irs_mileage_deduction_usd") is not None else "",
+                rep.get("estimated_tax_reserve_usd") if rep.get("estimated_tax_reserve_usd") is not None else "",
+                rep.get("data_status", ""),
+            ]
+        )
+        for sh in rep.get("shifts") or []:
+            s_local = _local_dt(sh["start_utc"], tz)
+            e_local = _local_dt(sh["end_utc"], tz)
+            hrs = round(max(0.0, (e_local - s_local).total_seconds()) / 3600.0, 2)
+            shift_rows.append(
+                [
+                    s_local.date().isoformat(),
+                    s_local.strftime("%H:%M"),
+                    e_local.strftime("%H:%M"),
+                    hrs,
+                    sh.get("delivery_count", 0),
+                    round(float(sh.get("gross_earnings_usd", 0.0)), 2),
+                    sh.get("active_delivery_miles") if sh.get("active_delivery_miles") is not None else "",
+                    sh.get("in_shift_deadhead_miles") if sh.get("in_shift_deadhead_miles") is not None else "",
+                    sh.get("shift_bookend_miles") if sh.get("shift_bookend_miles") is not None else "",
+                    sh.get("net_fuel_cost_usd") if sh.get("net_fuel_cost_usd") is not None else "",
+                    round(float(sh.get("cash_flow_net_usd", 0.0)), 2),
+                    round(float(sh.get("cash_flow_net_per_hr", 0.0)), 2),
+                ]
+            )
+
+    rows.extend(
+        [
+            [],
+            ["Individual Shifts"],
+            [
+                "Shift Date",
+                "Start (Local)",
+                "End (Local)",
+                "Hours",
+                "Deliveries",
+                "Gross ($)",
+                "Active Miles",
+                "Deadhead Miles",
+                "Bookend Miles",
+                "Net Fuel ($)",
+                "Cash-Flow Net ($)",
+                "Net $/hr",
+            ],
+            *shift_rows,
+        ]
+    )
+    return rows
+
+
+def build_idle_vs_start_rows(
+    idle_analysis: dict[str, Any],
+    tz_name: str = "America/New_York",
+) -> list[list[Any]]:
+    """Build the Idle vs. Start tab with observed rates, decision matrix formulas, and cycle log."""
+    tz = ZoneInfo(tz_name)
+    now_local = datetime.now(timezone.utc).astimezone(tz).strftime("%Y-%m-%d %H:%M %Z")
+    excess_source = idle_analysis.get("warm_restart_excess_source", "observed")
+    rows: list[list[Any]] = [
+        ["Mazda3 Skyactiv-G 2.5L: Idle vs. Restart Analysis", "", f"Last Synced: {now_local}"],
+        [],
+        ["Observed Metric", "Value", "Units / Notes"],
+        ["Warm Idle Burn Rate", round(float(idle_analysis.get("warm_idle_gph", 0.0)), 4), "gal/hr (ECT >= 80 C)"],
+        ["Cold Idle Burn Rate", round(float(idle_analysis.get("cold_idle_gph", 0.0)), 4), "gal/hr (ECT < 80 C)"],
+        ["Overall Idle Burn Rate", round(float(idle_analysis.get("overall_idle_gph", 0.0)), 4), "gal/hr"],
+        ["Avg Gas Price", round(float(idle_analysis.get("avg_gas_price_usd", 0.0)), 3), "$/gal (recent refuels)"],
+        ["Warm Idle Cost", "=B4*B7", "$/hr"],
+        ["Warm Restart Excess Burn", round(float(idle_analysis.get("warm_restart_excess_gal", 0.0)), 6), f"gal/restart ({excess_source})"],
+        ["Warm Restart Cost", "=B9*B7", "$/restart"],
+        ["Break-Even Stop Duration", "=IFERROR(B9/(B4/3600),0)", "seconds (shut off if longer)"],
+        ["Cold-Start Penalty (median)", round(float(idle_analysis.get("cold_start_penalty_gal", 0.0)), 4), "gal/cold start"],
+        ["Total Idle Fuel (Window)", round(float(idle_analysis.get("total_idle_gallons", 0.0)), 4), f"gal ({idle_analysis.get('total_idle_minutes', 0.0)} min)"],
+        ["Total Idle Cost (Window)", "=B13*B7", "$"],
+        ["Total Fuel Burned (Window)", round(float(idle_analysis.get("total_fuel_gallons", 0.0)), 4), "gal (OBD2 MAF)"],
+        ["Idle Share of Total Fuel", "=IFERROR(B13/B15,0)", "% of fuel burned idling"],
+        [],
+        ["Stop-Duration Decision Matrix", "Idle Burn (gal)", "Idle Cost ($)", "Warm Restart Cost ($)", "Net Fuel Saved (gal)", "Net $ Saved / Stop", "Recommendation"],
+    ]
+    matrix_start = len(rows) + 1
+    for idx, secs in enumerate((10, 15, 30, 60, 120, 180, 300, 600, 900)):
+        r = matrix_start + idx
+        rows.append(
+            [
+                secs,
+                f"=($B$4/3600)*A{r}",
+                f"=B{r}*$B$7",
+                "=$B$10",
+                f"=B{r}-$B$9",
+                f"=C{r}-D{r}",
+                f'=IF(F{r}>0,"Shut Off","Keep Idling")',
+            ]
+        )
+
+    rows.extend(
+        [
+            [],
+            ["Ignition Cycle Log"],
+            [
+                "Start (Local)",
+                "End (Local)",
+                "Duration (min)",
+                "Start Type",
+                "Start ECT (C)",
+                "End ECT (C)",
+                "Warmup (s)",
+                "Miles",
+                "Total Fuel (gal)",
+                "Idle Fuel (gal)",
+                "Idle (min)",
+                "First-15s Start Burn (gal)",
+                "Resting (V)",
+                "Avg Charging (V)",
+            ],
+        ]
+    )
+    for cyc in reversed(idle_analysis.get("cycles") or []):
+        s_loc = _local_dt(cyc["start_utc"], tz)
+        e_loc = _local_dt(cyc["end_utc"], tz)
+        rows.append(
+            [
+                s_loc.strftime("%Y-%m-%d %H:%M:%S"),
+                e_loc.strftime("%Y-%m-%d %H:%M:%S"),
+                round(float(cyc.get("duration_seconds", 0.0)) / 60.0, 1),
+                cyc.get("start_type", ""),
+                cyc.get("start_coolant_c") if cyc.get("start_coolant_c") is not None else "",
+                cyc.get("end_coolant_c") if cyc.get("end_coolant_c") is not None else "",
+                cyc.get("warmup_seconds") if cyc.get("warmup_seconds") is not None else "",
+                round(float(cyc.get("distance_miles", 0.0)), 2),
+                round(float(cyc.get("fuel_gallons", 0.0)), 4),
+                round(float(cyc.get("idle_gallons", 0.0)), 5),
+                round(float(cyc.get("idle_seconds", 0.0)) / 60.0, 1),
+                cyc.get("first_15s_gallons") if cyc.get("first_15s_gallons") is not None else "",
+                cyc.get("resting_voltage_v") if cyc.get("resting_voltage_v") is not None else "",
+                cyc.get("avg_charging_voltage_v") if cyc.get("avg_charging_voltage_v") is not None else "",
+            ]
+        )
+    return rows
+
+
+def build_car_efficiency_rows(
+    efficiency: dict[str, Any],
+    overview: dict[str, Any],
+    tz_name: str = "America/New_York",
+) -> list[list[Any]]:
+    """Build the Car Efficiency tab with speed bands, trip categories, weather, and refuel comparisons."""
+    tz = ZoneInfo(tz_name)
+    now_local = datetime.now(timezone.utc).astimezone(tz).strftime("%Y-%m-%d %H:%M %Z")
+    rows: list[list[Any]] = [
+        ["Speed-Band Fuel Efficiency", "Miles", "Gallons", "MPG", "Minutes", "% of Miles", "% of Fuel", f"Last Synced: {now_local}"],
+    ]
+    by_band = efficiency.get("by_speed_band") or {}
+    band_labels = [
+        ("urban_0_25", "0-25 mph (Urban)"),
+        ("arterial_25_45", "25-45 mph (Arterial)"),
+        ("highway_45_60", "45-60 mph (Highway)"),
+        ("interstate_60_plus", "60+ mph (Interstate)"),
+    ]
+    for idx, (key, label) in enumerate(band_labels, start=2):
+        b = by_band.get(key) or {}
+        rows.append(
+            [
+                label,
+                round(float(b.get("miles", 0.0)), 2),
+                round(float(b.get("gallons", 0.0)), 4),
+                f"=IFERROR(B{idx}/C{idx},0)",
+                round(float(b.get("seconds", 0.0)) / 60.0, 1),
+                f"=IFERROR(B{idx}/$B$6,0)",
+                f"=IFERROR(C{idx}/$C$6,0)",
+            ]
+        )
+    rows.append(
+        [
+            "Total Speed Bands",
+            "=SUM(B2:B5)",
+            "=SUM(C2:C5)",
+            "=IFERROR(B6/C6,0)",
+            "=SUM(E2:E5)",
+            "=IFERROR(B6/B6,0)",
+            "=IFERROR(C6/C6,0)",
+        ]
+    )
+
+    rows.extend(
+        [
+            [],
+            ["Trip Category Breakdown", "Trips", "Miles", "Total Fuel (gal)", "MPG", "Idle Fuel (gal)", "Cold-Start Fuel (gal)", "Idle Share (%)"],
+        ]
+    )
+    cat_start = len(rows) + 1
+    for c_idx, (cat_key, c) in enumerate(sorted((efficiency.get("by_category") or {}).items())):
+        r = cat_start + c_idx
+        rows.append(
+            [
+                str(cat_key).replace("_", " ").title(),
+                c.get("trips", 0),
+                round(float(c.get("miles", 0.0)), 2),
+                round(float(c.get("gallons", 0.0)), 4),
+                f"=IFERROR(C{r}/D{r},0)",
+                round(float(c.get("idle_gallons", 0.0)), 4),
+                round(float(c.get("cold_start_gallons", 0.0)), 4),
+                f"=IFERROR(F{r}/D{r},0)",
+            ]
+        )
+
+    rows.extend(
+        [
+            [],
+            ["Manual vs. OBD2 Refuel Comparison", "Station", "Tank Type", "Manual Miles", "OBD2 Miles", "Manual Gal", "OBD2 Cal MAF (gal)", "Manual MPG", "OBD2 MPG", "Implied Cal", "Coverage"],
+        ]
+    )
+    for comp in sorted(
+        overview.get("refuel_comparisons") or [],
+        key=lambda c: str(c.get("refuel_timestamp", "")),
+        reverse=True,
+    ):
+        rows.append(
+            [
+                _local_dt(comp["refuel_timestamp"], tz).date().isoformat(),
+                comp.get("station") or "",
+                "Full" if comp.get("is_full_tank", True) else "Partial",
+                comp["manual_trip_miles"] if comp.get("manual_trip_miles") is not None else "",
+                round(float(comp.get("obd_miles", 0.0)), 2),
+                comp.get("manual_gallons", ""),
+                round(float(comp.get("obd_cal_maf_gallons", 0.0)), 3),
+                comp["manual_mpg"] if comp.get("manual_mpg") is not None else "",
+                comp["obd_mpg"] if comp.get("obd_mpg") is not None else "",
+                comp["implied_calibration_factor"] if comp.get("implied_calibration_factor") is not None else "",
+                comp.get("coverage_status", "No OBD2"),
+            ]
+        )
+    return rows
+
+
+def build_vehicle_health_rows(
+    health: dict[str, Any],
+    trips_report: dict[str, Any],
+    tz_name: str = "America/New_York",
+) -> list[list[Any]]:
+    """Build the Vehicle Health tab with active anomalies and per-trip/cycle health metrics."""
+    tz = ZoneInfo(tz_name)
+    anomalies = health.get("active_anomalies") or []
+    rows: list[list[Any]] = [
+        ["Active Health Anomalies", "Severity", "Count", "Summary"],
+    ]
+    if anomalies:
+        for a in anomalies:
+            rows.append(
+                [
+                    a.get("title", ""),
+                    a.get("severity", ""),
+                    a.get("occurrence_count", 1),
+                    a.get("detail", ""),
+                ]
+            )
+    else:
+        rows.append(["All Clear", "info", 0, "No persistent anomalies detected"])
+
+    rows.extend(
+        [
+            [],
+            ["Trip Health & Driving Log"],
+            [
+                "Start (Local)",
+                "Category",
+                "Place",
+                "Miles",
+                "MPG",
+                "Warm LTFT (%)",
+                "Harsh Brakes",
+                "Harsh Accels",
+                "Climb (m)",
+                "Weather (C)",
+            ],
+        ]
+    )
+    for t in sorted(trips_report.get("trips") or [], key=lambda x: str(x.get("start_utc", "")), reverse=True):
+        rows.append(
+            [
+                _local_dt(t["start_utc"], tz).strftime("%Y-%m-%d %H:%M"),
+                str(t.get("trip_category", "")).replace("_", " ").title(),
+                t.get("place_label") or "",
+                round(float(t.get("distance_miles", 0.0)), 2),
+                round(float(t["mpg"]), 1) if t.get("mpg") is not None else "",
+                round(float(t["median_warm_ltft_pct"]), 2) if t.get("median_warm_ltft_pct") is not None else "",
+                int(t.get("harsh_brake_count", 0)),
+                int(t.get("harsh_accel_count", 0)),
+                round(float(t.get("climb_meters", 0.0)), 1),
+                round(float(t["weather_temp_c"]), 1) if t.get("weather_temp_c") is not None else "",
+            ]
+        )
+    return rows
+
+
+def build_area_aliases_rows(
+    aliases: dict[str, str],
+    raw_areas: Sequence[str],
+) -> list[list[Any]]:
+    """Build the Area Aliases tab listing configured mappings and unaliased raw areas."""
+    rows: list[list[Any]] = [
+        ["Configured Area Aliases", "Canonical Delivery Area"],
+    ]
+    for raw_k, canon in sorted(aliases.items()):
+        rows.append([raw_k, canon])
+    if not aliases:
+        rows.append(["(none yet)", ""])
+
+    unaliased = sorted({a for a in raw_areas if a and a != "unassigned" and a not in aliases})
+    rows.extend([[], ["Discovered Raw Areas Without Alias"]])
+    for raw_k in unaliased:
+        rows.append([raw_k])
+    return rows
+
+
+def build_analytics_dashboard_rows(
+    overview: dict[str, Any] | None = None,
+    tz_name: str = "America/New_York",
+) -> list[list[Any]]:
+    """Build the Dashboard tab driven by live cross-tab Google Sheets formulas."""
+    tz = ZoneInfo(tz_name)
+    now_local = datetime.now(timezone.utc).astimezone(tz).strftime("%Y-%m-%d %H:%M %Z")
+    cal = (overview or {}).get("calibration") or {}
+    rolling_mpg = (overview or {}).get("rolling_tank_mpg")
+    return [
+        ["Uber Eats & Mazda3 Analytics Dashboard", "", f"Last Synced: {now_local}"],
+        [],
+        ["Delivery & Tip KPIs", "Value", "Formula / Source"],
+        ["Total Orders Tagged", "=COUNTA('Delivery Orders'!$A$2:$A)", "Delivery Orders"],
+        ["Tipped Orders", "=COUNTIF('Delivery Orders'!$J$2:$J, \">0\")", "Delivery Orders"],
+        ["Overall Tip Rate (%)", "=IFERROR(B5/B4,0)", "Tipped / Total Orders"],
+        ["Total Gross Payout ($)", "=SUM('Delivery Orders'!$K$2:$K)", "Base + Tips"],
+        ["Total Base Fare ($)", "=SUM('Delivery Orders'!$I$2:$I)", "Delivery Orders"],
+        ["Total Customer Tips ($)", "=SUM('Delivery Orders'!$J$2:$J)", "Delivery Orders"],
+        ["Overall Avg Tip ($)", "=IFERROR(B9/B4,0)", "All Orders"],
+        ["Weekday Avg Tip ($)", "=IFERROR(AVERAGEIF('Delivery Orders'!$D$2:$D, \"Weekday\", 'Delivery Orders'!$J$2:$J),0)", "Mon-Fri"],
+        ["Weekend Avg Tip ($)", "=IFERROR(AVERAGEIF('Delivery Orders'!$D$2:$D, \"Weekend\", 'Delivery Orders'!$J$2:$J),0)", "Sat-Sun"],
+        ["Avg Weekly Net $/hr", "=IFERROR(AVERAGE('Shifts & Weeks'!$M$3:$M$20),0)", "Shifts & Weeks"],
+        ["Total IRS Mileage Deduction ($)", "=SUM('Shifts & Weeks'!$O$3:$O$20)", "Shifts & Weeks"],
+        ["Total Est. Tax Reserve ($)", "=SUM('Shifts & Weeks'!$P$3:$P$20)", "Shifts & Weeks"],
+        [],
+        ["Car & Idle-vs.-Start KPIs", "Value", "Notes"],
+        ["Rolling Tank MPG (Pump)", round(float(rolling_mpg), 2) if rolling_mpg else "", "Pump odometer window"],
+        ["OBD2 MAF Calibration Factor", round(float(cal.get("calibration_factor", 1.0)), 4), "Calibrated" if cal.get("is_calibrated") else "Pending 2 full tanks"],
+        ["30-Day Speed-Band MPG", "='Car Efficiency'!D6", "Car Efficiency"],
+        ["Warm Idle Burn Rate (gal/hr)", "='Idle vs. Start'!B4", "Idle vs. Start"],
+        ["Warm Idle Cost ($/hr)", "='Idle vs. Start'!B8", "Idle vs. Start"],
+        ["Warm Restart Break-Even (sec)", "='Idle vs. Start'!B11", "Shut off if stopped longer"],
+        ["Idle Share of Total Fuel (%)", "='Idle vs. Start'!B16", "Idle vs. Start"],
+        ["Total Idle Cost in Window ($)", "='Idle vs. Start'!B14", "Idle vs. Start"],
+    ]
+
+
+class DeliveryAnalyticsSheetsSyncAdapter(Protocol):
+    """Seam for syncing the 8-tab Uber Eats & Mazda3 Analytics workbook."""
+
+    def sync_workbook(
+        self,
+        *,
+        dashboard_rows: list[list[Any]],
+        tip_metrics_rows: list[list[Any]],
+        delivery_orders_rows: list[list[Any]],
+        shifts_and_weeks_rows: list[list[Any]],
+        idle_vs_start_rows: list[list[Any]],
+        car_efficiency_rows: list[list[Any]],
+        vehicle_health_rows: list[list[Any]],
+        area_aliases_rows: list[list[Any]],
+    ) -> dict[str, Any]: ...
+
+
+class NoOpDeliveryAnalyticsSheetsSync:
+    """Default adapter when DELIVERY_ANALYTICS_SPREADSHEET_ID is not configured."""
+
+    def sync_workbook(
+        self,
+        *,
+        dashboard_rows: list[list[Any]],
+        tip_metrics_rows: list[list[Any]],
+        delivery_orders_rows: list[list[Any]],
+        shifts_and_weeks_rows: list[list[Any]],
+        idle_vs_start_rows: list[list[Any]],
+        car_efficiency_rows: list[list[Any]],
+        vehicle_health_rows: list[list[Any]],
+        area_aliases_rows: list[list[Any]],
+    ) -> dict[str, Any]:
+        return {
+            "synced": False,
+            "spreadsheet_url": "",
+            "tabs": [],
+        }
+
+
+class GoogleSheetsDeliveryAnalyticsSync:
+    """Syncs all 8 analytics tabs to the dedicated Uber Eats & Mazda3 Analytics workbook."""
+
+    def __init__(
+        self,
+        spreadsheet_id: str,
+        credentials_path: str,
+        spreadsheet_loader: Callable[[], Any] | None = None,
+    ) -> None:
+        self._spreadsheet_id = spreadsheet_id
+        self._credentials_path = credentials_path
+        self._spreadsheet_loader = spreadsheet_loader
+
+    def _open_spreadsheet(self) -> Any:
+        if self._spreadsheet_loader is not None:
+            return self._spreadsheet_loader()
+        import gspread  # type: ignore[import-untyped]
+
+        client = gspread.service_account(filename=self._credentials_path)
+        return client.open_by_key(self._spreadsheet_id)
+
+    @staticmethod
+    def _replace_tab(sh: Any, title: str, rows: list[list[Any]]) -> Any:
+        import gspread  # type: ignore[import-untyped]
+
+        max_cols = max((len(r) for r in rows), default=10)
+        try:
+            ws = sh.worksheet(title)
+        except gspread.WorksheetNotFound:
+            ws = sh.add_worksheet(
+                title=title,
+                rows=max(len(rows) + 50, 100),
+                cols=max(max_cols, 12),
+            )
+        ws.clear()
+        if rows:
+            ws.update(values=rows, range_name="A1", value_input_option="USER_ENTERED")
+        return ws
+
+    def sync_workbook(
+        self,
+        *,
+        dashboard_rows: list[list[Any]],
+        tip_metrics_rows: list[list[Any]],
+        delivery_orders_rows: list[list[Any]],
+        shifts_and_weeks_rows: list[list[Any]],
+        idle_vs_start_rows: list[list[Any]],
+        car_efficiency_rows: list[list[Any]],
+        vehicle_health_rows: list[list[Any]],
+        area_aliases_rows: list[list[Any]],
+    ) -> dict[str, Any]:
+        if not self._spreadsheet_id or (not self._credentials_path and self._spreadsheet_loader is None):
+            return NoOpDeliveryAnalyticsSheetsSync().sync_workbook(
+                dashboard_rows=dashboard_rows,
+                tip_metrics_rows=tip_metrics_rows,
+                delivery_orders_rows=delivery_orders_rows,
+                shifts_and_weeks_rows=shifts_and_weeks_rows,
+                idle_vs_start_rows=idle_vs_start_rows,
+                car_efficiency_rows=car_efficiency_rows,
+                vehicle_health_rows=vehicle_health_rows,
+                area_aliases_rows=area_aliases_rows,
+            )
+
+        sh = self._open_spreadsheet()
+        ordered_tabs = [
+            ("Dashboard", dashboard_rows),
+            ("Tip Metrics", tip_metrics_rows),
+            ("Delivery Orders", delivery_orders_rows),
+            ("Shifts & Weeks", shifts_and_weeks_rows),
+            ("Idle vs. Start", idle_vs_start_rows),
+            ("Car Efficiency", car_efficiency_rows),
+            ("Vehicle Health", vehicle_health_rows),
+            ("Area Aliases", area_aliases_rows),
+        ]
+        tab_ids: dict[str, int] = {}
+        for title, tab_rows in ordered_tabs:
+            ws = self._replace_tab(sh, title, tab_rows)
+            tab_ids[title] = int(ws.id)
+
+        return {
+            "synced": True,
+            "spreadsheet_url": f"https://docs.google.com/spreadsheets/d/{self._spreadsheet_id}/edit#gid={tab_ids['Dashboard']}",
+            "tabs": [t for t, _ in ordered_tabs],
+            "tab_gids": tab_ids,
+        }
+
+
+def sync_delivery_analytics_workbook(
+    store: Any,
+    config: Any,
+    adapter: DeliveryAnalyticsSheetsSyncAdapter,
+    *,
+    days: int = 90,
+    home_geofence: tuple[float, float, float] | None = None,
+    as_of: datetime | None = None,
+) -> dict[str, Any]:
+    """Assemble all 8 Delivery & Mazda3 analytics tabs from SQLite and sync to Google Sheets."""
+    from mazda_fuel_advisor.analytics_queries import (
+        build_efficiency_breakdown,
+        build_overview_payload,
+        build_trips_report,
+        build_vehicle_health_report,
+        compute_idle_vs_start_analysis,
+    )
+    from mazda_fuel_advisor.earnings_pipeline import build_earnings_summary
+    from mazda_fuel_advisor.order_tagging import (
+        list_delivery_orders,
+        query_order_tip_analytics,
+    )
+
+    now_utc = ensure_utc(as_of) if as_of is not None else datetime.now(timezone.utc)
+    tz_name = config.vehicle.timezone
+
+    orders_payload = list_delivery_orders(store=store, config=config, limit=5000)
+    dropoff_analytics = query_order_tip_analytics(
+        store=store, config=config, area_lens="dropoff", min_orders=1
+    )
+    pickup_analytics = query_order_tip_analytics(
+        store=store, config=config, area_lens="pickup", min_orders=1
+    )
+    earnings_summary = build_earnings_summary(
+        store=store, config=config, weeks=52, include_shifts=True, as_of=now_utc
+    )
+    idle_analysis = compute_idle_vs_start_analysis(
+        store=store, config=config, days=days, as_of=now_utc
+    )
+    overview = build_overview_payload(
+        store=store, config=config, home_geofence=home_geofence, as_of=now_utc
+    )
+    trips_rep = build_trips_report(
+        store=store, config=config, days=days, home_geofence=home_geofence, as_of=now_utc
+    )
+    efficiency = build_efficiency_breakdown(
+        store=store, config=config, days=min(days, 30), home_geofence=home_geofence, as_of=now_utc
+    )
+    health = build_vehicle_health_report(
+        store=store, config=config, days=min(days, 30), as_of=now_utc
+    )
+    aliases = store.get_area_aliases()
+    raw_areas = [
+        area
+        for o in orders_payload.get("orders") or []
+        for area in (o.get("pickup_raw_area"), o.get("dropoff_raw_area"))
+        if area
+    ]
+
+    res = adapter.sync_workbook(
+        dashboard_rows=build_analytics_dashboard_rows(overview=overview, tz_name=tz_name),
+        tip_metrics_rows=build_tip_metrics_rows(
+            dropoff_analytics=dropoff_analytics,
+            pickup_analytics=pickup_analytics,
+            tz_name=tz_name,
+        ),
+        delivery_orders_rows=build_delivery_orders_rows(orders_payload, tz_name=tz_name),
+        shifts_and_weeks_rows=build_shifts_and_weeks_rows(earnings_summary, tz_name=tz_name),
+        idle_vs_start_rows=build_idle_vs_start_rows(idle_analysis, tz_name=tz_name),
+        car_efficiency_rows=build_car_efficiency_rows(efficiency, overview, tz_name=tz_name),
+        vehicle_health_rows=build_vehicle_health_rows(health, trips_rep, tz_name=tz_name),
+        area_aliases_rows=build_area_aliases_rows(aliases, raw_areas),
+    )
+    return {
+        **res,
+        "orders_synced": orders_payload.get("count", 0),
+        "cycles_synced": idle_analysis.get("cycle_count", 0),
+    }
 
 
 if __name__ == "__main__":

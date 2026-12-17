@@ -14,13 +14,12 @@ dependencies = [
     "mcp>=1.2",
     "tzdata>=2024.2",
     "pypdf>=5.0",
-]
-
-[project.optional-dependencies]
-sheets = [
     "gspread>=6.1",
     "google-auth>=2.35",
 ]
+
+[project.optional-dependencies]
+sheets = []
 
 [dependency-groups]
 dev = [
@@ -35,6 +34,7 @@ mazda-fuel-import-earnings = "mazda_fuel_advisor.earnings_pipeline:cli_main"
 mazda-fuel-import-carscanner = "mazda_fuel_advisor.carscanner_csv:cli_main"
 mazda-fuel-sync-sheets = "mazda_fuel_advisor.sheets_sync:cli_sync_obd_main"
 mazda-fuel-log-miles = "mazda_fuel_advisor.earnings_pipeline:cli_log_miles_main"
+mazda-fuel-order-tags = "mazda_fuel_advisor.order_tagging:cli_main"
 
 [build-system]
 requires = ["hatchling"]

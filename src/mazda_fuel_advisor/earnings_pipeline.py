@@ -31,6 +31,11 @@ from mazda_fuel_advisor.notifier import (
     NtfyNotifier,
     build_weekly_earnings_notification,
 )
+from mazda_fuel_advisor.order_tagging import (
+    NominatimReverseGeocoderAdapter,
+    ReverseGeocoder,
+    enrich_order_tags,
+)
 from mazda_fuel_advisor.sheets_sync import (
     GoogleSheetsWeeklyEarningsSync,
     NoOpWeeklyEarningsSync,
@@ -122,6 +127,8 @@ async def import_earnings_path(
     notify: bool = False,
     resync_sheets: bool = False,
     as_of: datetime | None = None,
+    enrich_tags: bool = False,
+    geocoder: ReverseGeocoder | None = None,
 ) -> EarningsImportBatchResult:
     """Scan a PDF file or directory, upsert statements, compute reports, and sync/notify."""
     target_path = Path(target)
@@ -243,6 +250,12 @@ async def import_earnings_path(
         )
 
     eff_hr = resolve_hourly_time_value(store, config=config, as_of=as_of)
+    if enrich_tags:
+        adapter = geocoder or NominatimReverseGeocoderAdapter(
+            user_agent=config.order_tagging.nominatim_user_agent,
+            min_interval_seconds=config.order_tagging.nominatim_min_interval_seconds,
+        )
+        await enrich_order_tags(store=store, config=config, geocoder=adapter)
     return EarningsImportBatchResult(
         files_scanned=len(pdf_paths),
         inserted=inserted,
@@ -425,6 +438,11 @@ def cli_main(argv: Sequence[str] | None = None) -> None:
         default=4,
         help="Number of recent weeks to display in the summary (default: 4).",
     )
+    parser.add_argument(
+        "--enrich-tags",
+        action="store_true",
+        help="Enrich Delivery Order pickup/dropoff areas via spatial-cached Nominatim.",
+    )
     args = parser.parse_args(argv)
 
     settings = RuntimeSettings()
@@ -463,6 +481,7 @@ def cli_main(argv: Sequence[str] | None = None) -> None:
                 notifier=notifier,
                 notify=args.notify,
                 resync_sheets=args.resync_sheets,
+                enrich_tags=args.enrich_tags,
             )
         )
         print(

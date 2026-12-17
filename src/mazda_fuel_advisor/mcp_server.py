@@ -25,16 +25,27 @@ from mazda_fuel_advisor.earnings_pipeline import (
 )
 from mazda_fuel_advisor.models import RefuelEvent, ensure_utc
 from mazda_fuel_advisor.notifier import Notifier, NtfyNotifier
+from mazda_fuel_advisor.order_tagging import (
+    NominatimReverseGeocoderAdapter,
+    ReverseGeocoder,
+    enrich_order_tags as run_order_tag_enrichment,
+    list_delivery_orders as query_delivery_orders,
+    query_order_tip_analytics,
+)
 from mazda_fuel_advisor.sheets_sync import (
+    DeliveryAnalyticsSheetsSyncAdapter,
+    GoogleSheetsDeliveryAnalyticsSync,
     GoogleSheetsObdTelemetrySync,
     GoogleSheetsRefuelSync,
     GoogleSheetsWeeklyEarningsSync,
+    NoOpDeliveryAnalyticsSheetsSync,
     NoOpObdTelemetrySheetsSync,
     NoOpRefuelSync,
     NoOpWeeklyEarningsSync,
     ObdTelemetrySheetsSyncAdapter,
     RefuelSyncAdapter,
     WeeklyEarningsSyncAdapter,
+    sync_delivery_analytics_workbook,
 )
 from mazda_fuel_advisor.stations import (
     GooglePlacesStationAdapter,
@@ -70,6 +81,8 @@ class FuelAdvisorMCPService:
         timeline_folder: str = "",
         torque_csv_folder: str = "",
         obd_sheets_sync: ObdTelemetrySheetsSyncAdapter | None = None,
+        geocoder: ReverseGeocoder | None = None,
+        delivery_analytics_sync: DeliveryAnalyticsSheetsSyncAdapter | None = None,
     ) -> None:
         self._store = store
         self._provider = station_provider
@@ -77,12 +90,19 @@ class FuelAdvisorMCPService:
         self._sync = sync_adapter or NoOpRefuelSync()
         self._earnings_sync = earnings_sync_adapter or NoOpWeeklyEarningsSync()
         self._obd_sheets_sync = obd_sheets_sync or NoOpObdTelemetrySheetsSync()
+        self._delivery_analytics_sync = (
+            delivery_analytics_sync or NoOpDeliveryAnalyticsSheetsSync()
+        )
         self._notifier = notifier
         self._earnings_folder = earnings_folder or config.earnings.folder_path
         self._clock = now_fn or (lambda: datetime.now(timezone.utc))
         self._home_geofence = home_geofence
         self._timeline_folder = timeline_folder
         self._torque_csv_folder = torque_csv_folder
+        self._geocoder = geocoder or NominatimReverseGeocoderAdapter(
+            user_agent=config.order_tagging.nominatim_user_agent,
+            min_interval_seconds=config.order_tagging.nominatim_min_interval_seconds,
+        )
 
     def _effective_mpg(self) -> float:
         return self._store.get_effective_mpg(
@@ -405,6 +425,102 @@ class FuelAdvisorMCPService:
             tz_name=self._config.vehicle.timezone,
         )
 
+    async def enrich_order_tags(self, force_regeocode: bool = False) -> dict[str, Any]:
+        res = await run_order_tag_enrichment(
+            store=self._store,
+            config=self._config,
+            geocoder=self._geocoder,
+            force_regeocode=force_regeocode,
+        )
+        return res.model_dump(mode="json")
+
+    def get_tip_area_analytics(
+        self,
+        area_lens: str = "dropoff",
+        group_by: str = "area,time_of_day_block,season",
+        season: str | None = None,
+        time_of_day_block: str | None = None,
+        area: str | None = None,
+        day_type: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        min_orders: int = 1,
+        include_unassigned: bool = True,
+    ) -> dict[str, Any]:
+        dims = [d.strip() for d in group_by.split(",") if d.strip()]
+        return query_order_tip_analytics(
+            store=self._store,
+            config=self._config,
+            area_lens=area_lens,
+            group_by=dims,
+            season=season,
+            time_of_day_block=time_of_day_block,
+            area=area,
+            day_type=day_type,
+            start_date=start_date,
+            end_date=end_date,
+            min_orders=min_orders,
+            include_unassigned=include_unassigned,
+        )
+
+    def tag_delivery_order(
+        self,
+        order_event_at: str,
+        dropoff_area: str | None = None,
+        pickup_area: str | None = None,
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        rec = self._store.set_order_manual_tag(
+            datetime.fromisoformat(order_event_at),
+            pickup_area=pickup_area,
+            dropoff_area=dropoff_area,
+            notes=notes,
+        )
+        return rec.model_dump(mode="json")
+
+    def set_area_alias(self, raw_area: str, canonical_area: str) -> dict[str, Any]:
+        self._store.upsert_area_alias(raw_area, canonical_area)
+        return {
+            "status": "ok",
+            "raw_area": raw_area.strip(),
+            "canonical_area": canonical_area.strip(),
+        }
+
+    def list_delivery_orders(
+        self,
+        limit: int = 50,
+        unassigned_only: bool = False,
+        season: str | None = None,
+        time_of_day_block: str | None = None,
+        area: str | None = None,
+    ) -> dict[str, Any]:
+        return query_delivery_orders(
+            store=self._store,
+            config=self._config,
+            limit=limit,
+            unassigned_only=unassigned_only,
+            season=season,
+            time_of_day_block=time_of_day_block,
+            area=area,
+        )
+
+    async def sync_delivery_analytics_sheet(
+        self, days: int = 90, enrich_orders: bool = False
+    ) -> dict[str, Any]:
+        now_utc = ensure_utc(self._clock())
+        if enrich_orders:
+            await run_order_tag_enrichment(
+                store=self._store, config=self._config, geocoder=self._geocoder
+            )
+        return sync_delivery_analytics_workbook(
+            store=self._store,
+            config=self._config,
+            adapter=self._delivery_analytics_sync,
+            days=days,
+            home_geofence=self._home_geofence,
+            as_of=now_utc,
+        )
+
 
 def _build_runtime_service() -> tuple[FuelAdvisorMCPService, FuelAdvisorStore]:
     settings = RuntimeSettings()
@@ -464,6 +580,17 @@ def _build_runtime_service() -> tuple[FuelAdvisorMCPService, FuelAdvisorStore]:
                 )
                 if has_sheets
                 else NoOpObdTelemetrySheetsSync()
+            ),
+            delivery_analytics_sync=(
+                GoogleSheetsDeliveryAnalyticsSync(
+                    spreadsheet_id=settings.delivery_analytics_spreadsheet_id,
+                    credentials_path=settings.google_sheets_credentials_path,
+                )
+                if (
+                    settings.delivery_analytics_spreadsheet_id
+                    and settings.google_sheets_credentials_path
+                )
+                else NoOpDeliveryAnalyticsSheetsSync()
             ),
         ),
         store,
@@ -614,6 +741,91 @@ def set_place_alias(place_id: str, alias_name: str) -> dict[str, Any]:
 async def sync_obd_sheets(days: int = 90, enrich: bool = True) -> dict[str, Any]:
     """Enrich recent GPS trips (USGS 3DEP + Open-Meteo) and sync OBD Trips/Dashboard to Google Sheets."""
     return await _get_service().sync_obd_sheets(days=days, enrich=enrich)
+
+
+@mcp.tool()
+async def enrich_order_tags(force_regeocode: bool = False) -> dict[str, Any]:
+    """Resolve pickup/dropoff Delivery Areas for imported Uber Eats orders via spatial-cached Nominatim."""
+    return await _get_service().enrich_order_tags(force_regeocode=force_regeocode)
+
+
+@mcp.tool()
+def get_tip_area_analytics(
+    area_lens: str = "dropoff",
+    group_by: str = "area,time_of_day_block,season",
+    season: str | None = None,
+    time_of_day_block: str | None = None,
+    area: str | None = None,
+    day_type: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    min_orders: int = 1,
+    include_unassigned: bool = True,
+) -> dict[str, Any]:
+    """Aggregate delivery tip rate, avg/median/p75 tip, and payout by Delivery Area, Time-of-Day Block, and Season."""
+    return _get_service().get_tip_area_analytics(
+        area_lens=area_lens,
+        group_by=group_by,
+        season=season,
+        time_of_day_block=time_of_day_block,
+        area=area,
+        day_type=day_type,
+        start_date=start_date,
+        end_date=end_date,
+        min_orders=min_orders,
+        include_unassigned=include_unassigned,
+    )
+
+
+@mcp.tool()
+def tag_delivery_order(
+    order_event_at: str,
+    dropoff_area: str | None = None,
+    pickup_area: str | None = None,
+    notes: str | None = None,
+) -> dict[str, Any]:
+    """Manually override pickup or dropoff Delivery Area (and notes) for a specific Delivery Order."""
+    return _get_service().tag_delivery_order(
+        order_event_at=order_event_at,
+        dropoff_area=dropoff_area,
+        pickup_area=pickup_area,
+        notes=notes,
+    )
+
+
+@mcp.tool()
+def set_area_alias(raw_area: str, canonical_area: str) -> dict[str, Any]:
+    """Map a raw reverse-geocoded area name to a canonical Delivery Area label."""
+    return _get_service().set_area_alias(raw_area=raw_area, canonical_area=canonical_area)
+
+
+@mcp.tool()
+def list_delivery_orders(
+    limit: int = 50,
+    unassigned_only: bool = False,
+    season: str | None = None,
+    time_of_day_block: str | None = None,
+    area: str | None = None,
+) -> dict[str, Any]:
+    """List individual Delivery Orders with resolved pickup/dropoff areas, time-of-day block, and season."""
+    return _get_service().list_delivery_orders(
+        limit=limit,
+        unassigned_only=unassigned_only,
+        season=season,
+        time_of_day_block=time_of_day_block,
+        area=area,
+    )
+
+
+@mcp.tool()
+async def sync_delivery_analytics_sheet(
+    days: int = 90,
+    enrich_orders: bool = False,
+) -> dict[str, Any]:
+    """Sync the 8-tab Uber Eats & Mazda3 Analytics Google Sheet (tips, orders, shifts, idle-vs-start, efficiency, health)."""
+    return await _get_service().sync_delivery_analytics_sheet(
+        days=days, enrich_orders=enrich_orders
+    )
 
 
 def main() -> None:

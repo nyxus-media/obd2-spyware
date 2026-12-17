@@ -14,8 +14,10 @@ from mazda_fuel_advisor.models import (
     AlertState,
     CompanionSample,
     EarningsTransaction,
+    GeocodeResult,
     ManualShiftMileage,
     NotificationEvent,
+    OrderTagRecord,
     ParsedWeeklyStatement,
     RankedStation,
     RefuelEvent,
@@ -295,6 +297,45 @@ class FuelAdvisorStore:
                 CREATE TABLE IF NOT EXISTS place_aliases (
                     place_id TEXT PRIMARY KEY,
                     alias_name TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS geocode_cache (
+                    lat_cell INTEGER NOT NULL,
+                    lon_cell INTEGER NOT NULL,
+                    raw_area TEXT NOT NULL,
+                    neighborhood TEXT,
+                    city TEXT,
+                    county TEXT,
+                    postcode TEXT,
+                    source TEXT NOT NULL DEFAULT 'nominatim',
+                    fetched_at TEXT NOT NULL,
+                    PRIMARY KEY (lat_cell, lon_cell)
+                );
+
+                CREATE TABLE IF NOT EXISTS order_tags (
+                    order_event_at TEXT PRIMARY KEY,
+                    delivery_processed_at TEXT,
+                    base_fare_usd REAL NOT NULL DEFAULT 0.0,
+                    tip_usd REAL NOT NULL DEFAULT 0.0,
+                    is_stacked INTEGER NOT NULL DEFAULT 0,
+                    pickup_lat REAL,
+                    pickup_lon REAL,
+                    pickup_raw_area TEXT,
+                    pickup_source TEXT NOT NULL DEFAULT 'unassigned',
+                    dropoff_lat REAL,
+                    dropoff_lon REAL,
+                    dropoff_raw_area TEXT,
+                    dropoff_source TEXT NOT NULL DEFAULT 'unassigned',
+                    manual_pickup_area TEXT,
+                    manual_dropoff_area TEXT,
+                    manual_notes TEXT,
+                    tagged_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS area_aliases (
+                    raw_area TEXT PRIMARY KEY,
+                    canonical_area TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
                 """
@@ -1520,3 +1561,264 @@ class FuelAdvisorStore:
                 "SELECT place_id, alias_name FROM place_aliases"
             ).fetchall()
         return {row["place_id"]: row["alias_name"] for row in rows}
+
+    @staticmethod
+    def _geocode_cell(lat: float, lon: float) -> tuple[int, int]:
+        # ~200 m spatial grid (~0.002 deg latitude)
+        return (round(lat * 500), round(lon * 500))
+
+    def get_cached_geocode(self, lat: float, lon: float) -> GeocodeResult | None:
+        lat_cell, lon_cell = self._geocode_cell(lat, lon)
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT raw_area, neighborhood, city, county, postcode, source
+                FROM geocode_cache
+                WHERE lat_cell = ? AND lon_cell = ?
+                LIMIT 1
+                """,
+                (lat_cell, lon_cell),
+            ).fetchone()
+        if row is None:
+            return None
+        return GeocodeResult(
+            raw_area=row["raw_area"],
+            neighborhood=row["neighborhood"],
+            city=row["city"],
+            county=row["county"],
+            postcode=row["postcode"],
+            source=row["source"],
+        )
+
+    def upsert_cached_geocode(self, lat: float, lon: float, result: GeocodeResult) -> None:
+        lat_cell, lon_cell = self._geocode_cell(lat, lon)
+        now_iso = _dt_to_iso(datetime.now(timezone.utc))
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO geocode_cache (
+                    lat_cell, lon_cell, raw_area, neighborhood, city, county, postcode, source, fetched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(lat_cell, lon_cell) DO UPDATE SET
+                    raw_area = excluded.raw_area,
+                    neighborhood = excluded.neighborhood,
+                    city = excluded.city,
+                    county = excluded.county,
+                    postcode = excluded.postcode,
+                    source = excluded.source,
+                    fetched_at = excluded.fetched_at
+                """,
+                (
+                    lat_cell,
+                    lon_cell,
+                    result.raw_area,
+                    result.neighborhood,
+                    result.city,
+                    result.county,
+                    result.postcode,
+                    result.source,
+                    now_iso,
+                ),
+            )
+            self._conn.commit()
+
+    @staticmethod
+    def _row_to_order_tag(row: sqlite3.Row) -> OrderTagRecord:
+        return OrderTagRecord(
+            order_event_at=_iso_to_dt(row["order_event_at"]),
+            delivery_processed_at=(
+                _iso_to_dt(row["delivery_processed_at"])
+                if row["delivery_processed_at"] is not None
+                else None
+            ),
+            base_fare_usd=float(row["base_fare_usd"]),
+            tip_usd=float(row["tip_usd"]),
+            is_stacked=bool(row["is_stacked"]),
+            pickup_lat=row["pickup_lat"],
+            pickup_lon=row["pickup_lon"],
+            pickup_raw_area=row["pickup_raw_area"],
+            pickup_source=row["pickup_source"],
+            dropoff_lat=row["dropoff_lat"],
+            dropoff_lon=row["dropoff_lon"],
+            dropoff_raw_area=row["dropoff_raw_area"],
+            dropoff_source=row["dropoff_source"],
+            manual_pickup_area=row["manual_pickup_area"],
+            manual_dropoff_area=row["manual_dropoff_area"],
+            manual_notes=row["manual_notes"],
+            tagged_at=_iso_to_dt(row["tagged_at"]),
+        )
+
+    def upsert_order_tag_auto(self, record: OrderTagRecord) -> None:
+        """Upsert auto-resolved order tag fields while preserving any manual override columns."""
+        order_iso = _dt_to_iso(record.order_event_at)
+        deliv_iso = (
+            _dt_to_iso(record.delivery_processed_at)
+            if record.delivery_processed_at is not None
+            else None
+        )
+        tagged_iso = _dt_to_iso(record.tagged_at or datetime.now(timezone.utc))
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO order_tags (
+                    order_event_at, delivery_processed_at, base_fare_usd, tip_usd, is_stacked,
+                    pickup_lat, pickup_lon, pickup_raw_area, pickup_source,
+                    dropoff_lat, dropoff_lon, dropoff_raw_area, dropoff_source,
+                    manual_pickup_area, manual_dropoff_area, manual_notes, tagged_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(order_event_at) DO UPDATE SET
+                    delivery_processed_at = excluded.delivery_processed_at,
+                    base_fare_usd = excluded.base_fare_usd,
+                    tip_usd = excluded.tip_usd,
+                    is_stacked = excluded.is_stacked,
+                    pickup_lat = excluded.pickup_lat,
+                    pickup_lon = excluded.pickup_lon,
+                    pickup_raw_area = excluded.pickup_raw_area,
+                    pickup_source = excluded.pickup_source,
+                    dropoff_lat = excluded.dropoff_lat,
+                    dropoff_lon = excluded.dropoff_lon,
+                    dropoff_raw_area = excluded.dropoff_raw_area,
+                    dropoff_source = excluded.dropoff_source,
+                    tagged_at = excluded.tagged_at
+                """,
+                (
+                    order_iso,
+                    deliv_iso,
+                    record.base_fare_usd,
+                    record.tip_usd,
+                    1 if record.is_stacked else 0,
+                    record.pickup_lat,
+                    record.pickup_lon,
+                    record.pickup_raw_area,
+                    record.pickup_source,
+                    record.dropoff_lat,
+                    record.dropoff_lon,
+                    record.dropoff_raw_area,
+                    record.dropoff_source,
+                    record.manual_pickup_area,
+                    record.manual_dropoff_area,
+                    record.manual_notes,
+                    tagged_iso,
+                ),
+            )
+            self._conn.commit()
+
+    def set_order_manual_tag(
+        self,
+        order_event_at: datetime,
+        *,
+        pickup_area: str | None = None,
+        dropoff_area: str | None = None,
+        notes: str | None = None,
+    ) -> OrderTagRecord:
+        """Set manual override fields on an order without overwriting auto-resolved fields."""
+        order_iso = _dt_to_iso(order_event_at)
+        now_iso = _dt_to_iso(datetime.now(timezone.utc))
+        p_clean = pickup_area.strip() if pickup_area is not None else None
+        d_clean = dropoff_area.strip() if dropoff_area is not None else None
+        n_clean = notes.strip() if notes is not None else None
+
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT * FROM order_tags WHERE order_event_at = ? LIMIT 1",
+                (order_iso,),
+            ).fetchone()
+            if existing is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO order_tags (
+                        order_event_at, pickup_source, dropoff_source,
+                        manual_pickup_area, manual_dropoff_area, manual_notes, tagged_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        order_iso,
+                        "manual" if p_clean is not None else "unassigned",
+                        "manual" if d_clean is not None else "unassigned",
+                        p_clean,
+                        d_clean,
+                        n_clean,
+                        now_iso,
+                    ),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE order_tags SET
+                        manual_pickup_area = COALESCE(?, manual_pickup_area),
+                        manual_dropoff_area = COALESCE(?, manual_dropoff_area),
+                        manual_notes = COALESCE(?, manual_notes),
+                        tagged_at = ?
+                    WHERE order_event_at = ?
+                    """,
+                    (p_clean, d_clean, n_clean, now_iso, order_iso),
+                )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM order_tags WHERE order_event_at = ? LIMIT 1",
+                (order_iso,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_order_tag(row)
+
+    def get_order_tag(self, order_event_at: datetime) -> OrderTagRecord | None:
+        order_iso = _dt_to_iso(order_event_at)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM order_tags WHERE order_event_at = ? LIMIT 1",
+                (order_iso,),
+            ).fetchone()
+        return self._row_to_order_tag(row) if row is not None else None
+
+    def list_order_tags(self) -> list[OrderTagRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM order_tags ORDER BY order_event_at ASC"
+            ).fetchall()
+        return [self._row_to_order_tag(row) for row in rows]
+
+    def upsert_area_alias(self, raw_area: str, canonical_area: str) -> None:
+        now_iso = _dt_to_iso(datetime.now(timezone.utc))
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO area_aliases (raw_area, canonical_area, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(raw_area) DO UPDATE SET
+                    canonical_area = excluded.canonical_area,
+                    updated_at = excluded.updated_at
+                """,
+                (raw_area.strip(), canonical_area.strip(), now_iso),
+            )
+            self._conn.commit()
+
+    def get_area_aliases(self) -> dict[str, str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT raw_area, canonical_area FROM area_aliases"
+            ).fetchall()
+        return {row["raw_area"]: row["canonical_area"] for row in rows}
+
+    def list_all_earnings_transactions(self) -> list[EarningsTransaction]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT processed_at, event_at, event_type, raw_label,
+                       earnings_usd, refund_expense_usd, balance_usd, line_index
+                FROM earnings_transactions
+                ORDER BY event_at ASC, line_index ASC, id ASC
+                """
+            ).fetchall()
+        return [
+            EarningsTransaction(
+                processed_at=_iso_to_dt(tx["processed_at"]),
+                event_at=_iso_to_dt(tx["event_at"]),
+                event_type=tx["event_type"],
+                raw_label=tx["raw_label"],
+                earnings_usd=tx["earnings_usd"],
+                refund_expense_usd=tx["refund_expense_usd"],
+                balance_usd=tx["balance_usd"],
+                line_index=tx["line_index"],
+            )
+            for tx in rows
+        ]

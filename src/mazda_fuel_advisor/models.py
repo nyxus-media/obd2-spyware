@@ -592,3 +592,80 @@ class OpenTankObdSummary(BaseModel):
     @classmethod
     def _normalize_optional_since_dt(cls, value: datetime | None) -> datetime | None:
         return ensure_utc(value) if value is not None else None
+
+
+class GeocodeResult(BaseModel):
+    """Reverse-geocoded Delivery Area result cached on a ~200 m spatial grid."""
+
+    raw_area: str
+    neighborhood: str | None = None
+    city: str | None = None
+    county: str | None = None
+    postcode: str | None = None
+    source: str = "nominatim"
+
+
+class DeliveryOrder(BaseModel):
+    """A single fulfilled Uber Eats dispatch extracted from statement transactions."""
+
+    event_at: datetime
+    delivery_processed_at: datetime | None = None
+    base_fare_usd: float = 0.0
+    tip_usd: float = 0.0
+    oip_insurance_usd: float = 0.0
+    is_stacked: bool = False
+    settlement_clamped: bool = False
+
+    @field_validator("event_at")
+    @classmethod
+    def _normalize_event_dt(cls, value: datetime) -> datetime:
+        return ensure_utc(value)
+
+    @field_validator("delivery_processed_at")
+    @classmethod
+    def _normalize_opt_dt(cls, value: datetime | None) -> datetime | None:
+        return ensure_utc(value) if value is not None else None
+
+
+class OrderTagRecord(BaseModel):
+    """Persisted pickup/dropoff Delivery Area attribution and manual overrides."""
+
+    order_event_at: datetime
+    delivery_processed_at: datetime | None = None
+    base_fare_usd: float = 0.0
+    tip_usd: float = 0.0
+    is_stacked: bool = False
+    pickup_lat: float | None = None
+    pickup_lon: float | None = None
+    pickup_raw_area: str | None = None
+    pickup_source: str = "unassigned"
+    dropoff_lat: float | None = None
+    dropoff_lon: float | None = None
+    dropoff_raw_area: str | None = None
+    dropoff_source: str = "unassigned"
+    manual_pickup_area: str | None = None
+    manual_dropoff_area: str | None = None
+    manual_notes: str | None = None
+    tagged_at: datetime | None = None
+
+    @field_validator("order_event_at")
+    @classmethod
+    def _normalize_order_dt(cls, value: datetime) -> datetime:
+        return ensure_utc(value)
+
+    @field_validator("delivery_processed_at", "tagged_at")
+    @classmethod
+    def _normalize_opt_dt(cls, value: datetime | None) -> datetime | None:
+        return ensure_utc(value) if value is not None else None
+
+
+class OrderTagEnrichmentResult(BaseModel):
+    """Summary of an order-area enrichment run."""
+
+    orders_scanned: int
+    orders_tagged: int
+    orders_unassigned: int
+    skipped_oip_only: int
+    geocode_cache_hits: int
+    geocode_fetched: int
+    geocode_failed: int

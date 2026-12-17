@@ -140,6 +140,29 @@ class EarningsConfig(BaseModel):
     )
 
 
+class TimeOfDayBlockConfig(BaseModel):
+    name: str
+    start_hour: int
+    end_hour: int
+
+
+class OrderTaggingConfig(BaseModel):
+    gps_tolerance_minutes: float = 5.0
+    max_settlement_lag_hours: float = 6.0
+    nominatim_min_interval_seconds: float = 1.0
+    nominatim_user_agent: str = "obd2-spyware/0.4 (local delivery area analytics)"
+    time_of_day_blocks: list[TimeOfDayBlockConfig] = Field(
+        default_factory=lambda: [
+            TimeOfDayBlockConfig(name="breakfast", start_hour=6, end_hour=11),
+            TimeOfDayBlockConfig(name="lunch", start_hour=11, end_hour=14),
+            TimeOfDayBlockConfig(name="afternoon", start_hour=14, end_hour=17),
+            TimeOfDayBlockConfig(name="dinner", start_hour=17, end_hour=21),
+            TimeOfDayBlockConfig(name="late_night", start_hour=21, end_hour=2),
+            TimeOfDayBlockConfig(name="overnight", start_hour=2, end_hour=6),
+        ]
+    )
+
+
 class AppConfig(BaseModel):
     vehicle: VehicleConfig = Field(default_factory=VehicleConfig)
     smoothing: SmoothingConfig = Field(default_factory=SmoothingConfig)
@@ -153,6 +176,7 @@ class AppConfig(BaseModel):
         default_factory=CostcoClosingOpportunityConfig
     )
     earnings: EarningsConfig = Field(default_factory=EarningsConfig)
+    order_tagging: OrderTaggingConfig = Field(default_factory=OrderTaggingConfig)
 
 
 class RuntimeSettings(BaseSettings):
@@ -174,6 +198,7 @@ class RuntimeSettings(BaseSettings):
     db_path: Path = Path("data/fuel_advisor.db")
     config_path: Path = Path("config.yaml")
     google_sheets_spreadsheet_id: str = ""
+    delivery_analytics_spreadsheet_id: str = ""
     google_sheets_credentials_path: str = ""
     google_sheets_worksheet_name: str = "Mazda3"
     google_sheets_form_responses_tab: str = "Form Responses 1"

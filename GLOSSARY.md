@@ -69,3 +69,23 @@ _Avoid_: Commute leg, buffer miles
 **Timeline Visit**:
 A stationary place stay imported from an on-device Google Maps Timeline export, used strictly for human-readable place labels rather than distance or fuel accounting.
 _Avoid_: Map stop, Google location
+
+**Delivery Order**:
+A single fulfilled Uber Eats dispatch parsed from a weekly statement, combining its base fare, customer tip, and timestamps.
+_Avoid_: Statement order, trip row, earning event
+
+**Delivery Area**:
+A canonical geographic label (resolved neighborhood-first from open reverse geocoding, falling back to place and ZIP, or an Area Alias) used to attribute pickup staging and customer dropoff tip patterns.
+_Avoid_: Zone, hotspot, neighborhood tag
+
+**Area Alias**:
+A driver-defined canonical label that renames or merges one or more raw reverse-geocoded area keys into a single Delivery Area.
+_Avoid_: Zone override, place nickname
+
+**Time-of-Day Block**:
+A configured local-time window anchored to a Delivery Order's dispatch timestamp (Breakfast, Lunch, Afternoon, Dinner, Late Night, or Overnight).
+_Avoid_: Daypart, shift slot, time bucket
+
+**Season**:
+A meteorological three-month calendar season (Winter, Spring, Summer, or Fall) derived from a Delivery Order's local dispatch date.
+_Avoid_: Quarter, period

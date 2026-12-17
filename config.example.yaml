@@ -107,3 +107,28 @@ earnings:
     min_shift_hours: 3.0
     min_usd_per_hr: 12.0
     max_usd_per_hr: 45.0
+
+order_tagging:
+  gps_tolerance_minutes: 5.0
+  max_settlement_lag_hours: 6.0
+  nominatim_min_interval_seconds: 1.0
+  nominatim_user_agent: "obd2-spyware/0.4 (local delivery area analytics)"
+  time_of_day_blocks:
+    - name: "breakfast"
+      start_hour: 6
+      end_hour: 11
+    - name: "lunch"
+      start_hour: 11
+      end_hour: 14
+    - name: "afternoon"
+      start_hour: 14
+      end_hour: 17
+    - name: "dinner"
+      start_hour: 17
+      end_hour: 21
+    - name: "late_night"
+      start_hour: 21
+      end_hour: 2
+    - name: "overnight"
+      start_hour: 2
+      end_hour: 6

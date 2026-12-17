@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import statistics
 from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 
@@ -14,10 +15,15 @@ from mazda_fuel_advisor.models import (
     ensure_utc,
 )
 from mazda_fuel_advisor.trip_analytics import (
+    _WARM_ECT_C,
+    _is_live_engine_point,
+    _split_ignition_cycles,
+    _summarize_cycle,
     compute_calibration_factor,
     compute_open_tank_obd_summary,
     compute_refuel_obd_comparisons,
     evaluate_vehicle_health,
+    integrate_segment_fuel_gallons,
     segment_trips_and_cycles,
 )
 
@@ -451,4 +457,180 @@ def build_refuel_summary_payload(
         "calibration": calibration.model_dump(mode="json"),
         "open_tank": open_tank.model_dump(mode="json"),
         "recent_comparisons": [c.model_dump(mode="json") for c in recent],
+    }
+
+
+_BASELINE_WARM_RESTART_EXCESS_GAL = 0.00065
+
+
+def compute_idle_vs_start_analysis(
+    store: FuelAdvisorStore,
+    config: AppConfig,
+    days: int = 90,
+    as_of: datetime | None = None,
+) -> dict[str, Any]:
+    """Compute warm/cold idle fuel burn rates, warm-restart surge, break-even stop time, and cycle log."""
+    now_utc = ensure_utc(as_of) if as_of is not None else datetime.now(timezone.utc)
+    since = now_utc - timedelta(days=max(1, days))
+    refuels = store.get_refuels_between()
+    telemetry = store.get_telemetry_between(since, now_utc, include_stale=False)
+    cal_since = min(since, now_utc - timedelta(days=90))
+    cal_tel = (
+        telemetry
+        if cal_since == since
+        else store.get_telemetry_between(cal_since, now_utc, include_stale=False)
+    )
+    calibration = compute_calibration_factor(refuels, cal_tel, config)
+    cal_factor = calibration.calibration_factor
+
+    recent_prices = [
+        r.price_per_gal for r in refuels[-10:] if r.price_per_gal and r.price_per_gal > 0.0
+    ]
+    avg_gas_price_usd = (
+        round(sum(recent_prices) / len(recent_prices), 3)
+        if recent_prices
+        else float(config.ranking.fallback_price_per_gal)
+    )
+
+    sorted_tel = sorted(telemetry, key=lambda r: r.timestamp)
+    raw_cycles = _split_ignition_cycles(sorted_tel)
+
+    warm_idle_gal = 0.0
+    warm_idle_sec = 0.0
+    steady_warm_idle_gal = 0.0
+    steady_warm_idle_sec = 0.0
+    cold_idle_gal = 0.0
+    cold_idle_sec = 0.0
+    total_idle_gal = 0.0
+    total_idle_sec = 0.0
+    total_fuel_gal = 0.0
+    cold_start_extra_samples: list[float] = []
+    warm_first15_observations: list[tuple[float, float]] = []
+    cycle_rows: list[dict[str, Any]] = []
+
+    for cyc_pts in raw_cycles:
+        summary = _summarize_cycle(cyc_pts, cal_factor)
+        cyc_has_maf = any(p.maf_gps is not None for p in cyc_pts)
+        cyc_start = cyc_pts[0].timestamp
+        cyc_idle_gal = 0.0
+        cyc_idle_sec = 0.0
+        cyc_cold_gal = 0.0
+        first15_gal = 0.0
+        first15_sec = 0.0
+
+        for i in range(1, len(cyc_pts)):
+            p0, p1 = cyc_pts[i - 1], cyc_pts[i]
+            dt = (p1.timestamp - p0.timestamp).total_seconds()
+            if dt <= 0.0 or dt > 60.0:
+                continue
+            seg_gal = integrate_segment_fuel_gallons(p0, p1, cal_factor) or 0.0
+            total_fuel_gal += seg_gal
+
+            avg_spd = (p0.speed_mph + p1.speed_mph) / 2.0
+            avg_ect = p0.coolant_temp_c if p0.coolant_temp_c is not None else p1.coolant_temp_c
+            engine_running = (
+                _is_live_engine_point(p0, cyc_has_maf)
+                or _is_live_engine_point(p1, cyc_has_maf)
+            )
+            if not engine_running:
+                continue
+
+            if (p1.timestamp - cyc_start).total_seconds() <= 15.5:
+                first15_gal += seg_gal
+                first15_sec += dt
+
+            if avg_ect is not None and avg_ect < _WARM_ECT_C:
+                cyc_cold_gal += seg_gal
+
+            if avg_spd < 1.0:
+                cyc_idle_gal += seg_gal
+                cyc_idle_sec += dt
+                total_idle_gal += seg_gal
+                total_idle_sec += dt
+                if avg_ect is not None and avg_ect < _WARM_ECT_C:
+                    cold_idle_gal += seg_gal
+                    cold_idle_sec += dt
+                else:
+                    warm_idle_gal += seg_gal
+                    warm_idle_sec += dt
+                    if (p0.timestamp - cyc_start).total_seconds() >= 15.5:
+                        steady_warm_idle_gal += seg_gal
+                        steady_warm_idle_sec += dt
+
+        if summary.is_cold_start and cyc_cold_gal > 0.0:
+            cold_start_extra_samples.append(cyc_cold_gal)
+        elif not summary.is_cold_start and first15_sec > 0.0 and first15_gal > 0.0:
+            warm_first15_observations.append((first15_gal, first15_sec))
+
+        cycle_rows.append(
+            {
+                "start_utc": summary.start_utc.isoformat(),
+                "end_utc": summary.end_utc.isoformat(),
+                "duration_seconds": summary.duration_seconds,
+                "start_type": "Cold" if summary.is_cold_start else "Warm",
+                "start_coolant_c": summary.start_coolant_c,
+                "end_coolant_c": summary.end_coolant_c,
+                "warmup_seconds": summary.warmup_seconds,
+                "distance_miles": summary.distance_miles,
+                "fuel_gallons": summary.fuel_gallons,
+                "idle_gallons": round(cyc_idle_gal, 5),
+                "idle_seconds": round(cyc_idle_sec, 1),
+                "first_15s_gallons": round(first15_gal, 6) if first15_sec > 0.0 else None,
+                "resting_voltage_v": summary.resting_voltage_v,
+                "avg_charging_voltage_v": summary.avg_charging_voltage_v,
+            }
+        )
+
+    warm_idle_gph = (
+        (steady_warm_idle_gal / steady_warm_idle_sec) * 3600.0
+        if steady_warm_idle_sec > 0.0
+        else ((warm_idle_gal / warm_idle_sec) * 3600.0 if warm_idle_sec > 0.0 else 0.0)
+    )
+    cold_idle_gph = (cold_idle_gal / cold_idle_sec) * 3600.0 if cold_idle_sec > 0.0 else 0.0
+    overall_idle_gph = (total_idle_gal / total_idle_sec) * 3600.0 if total_idle_sec > 0.0 else 0.0
+
+    warm_excess_list: list[float] = []
+    if warm_idle_gph > 0.0:
+        warm_idle_gps = warm_idle_gph / 3600.0
+        for f15_gal, f15_sec in warm_first15_observations:
+            warm_excess_list.append(max(0.0, f15_gal - warm_idle_gps * f15_sec))
+
+    if warm_excess_list:
+        warm_restart_excess_gal = statistics.median(warm_excess_list)
+        warm_restart_excess_source = "observed"
+    else:
+        warm_restart_excess_gal = _BASELINE_WARM_RESTART_EXCESS_GAL
+        warm_restart_excess_source = "baseline_estimate"
+
+    effective_idle_gph = warm_idle_gph if warm_idle_gph > 0.0 else overall_idle_gph
+    break_even_seconds = (
+        warm_restart_excess_gal / (effective_idle_gph / 3600.0)
+        if effective_idle_gph > 0.0
+        else 0.0
+    )
+    cold_start_penalty_gal = (
+        statistics.median(cold_start_extra_samples)
+        if cold_start_extra_samples
+        else 0.0
+    )
+    cold_starts = sum(1 for c in cycle_rows if c["start_type"] == "Cold")
+    warm_restarts = len(cycle_rows) - cold_starts
+
+    return {
+        "days": days,
+        "cycle_count": len(cycle_rows),
+        "cold_start_count": cold_starts,
+        "warm_restart_count": warm_restarts,
+        "avg_gas_price_usd": avg_gas_price_usd,
+        "total_fuel_gallons": round(total_fuel_gal, 4),
+        "total_idle_gallons": round(total_idle_gal, 4),
+        "total_idle_minutes": round(total_idle_sec / 60.0, 1),
+        "warm_idle_gph": round(warm_idle_gph, 4),
+        "cold_idle_gph": round(cold_idle_gph, 4),
+        "overall_idle_gph": round(overall_idle_gph, 4),
+        "warm_restart_excess_gal": round(warm_restart_excess_gal, 6),
+        "warm_restart_excess_source": warm_restart_excess_source,
+        "break_even_seconds": round(break_even_seconds, 1),
+        "cold_start_penalty_gal": round(cold_start_penalty_gal, 4),
+        "cycles": cycle_rows,
     }
