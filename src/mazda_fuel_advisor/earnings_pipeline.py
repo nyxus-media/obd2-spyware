@@ -72,6 +72,7 @@ def compute_report_for_statement(
         win_end = max(win_end, next_odo)
 
     telemetry = store.get_telemetry_between(win_start, win_end, include_stale=False)
+    companion_samples = store.get_companion_samples_between(win_start, win_end)
     tz = ZoneInfo(config.vehicle.timezone)
     start_date = (statement.period_start_utc.astimezone(tz).date() - timedelta(days=1)).isoformat()
     end_date = (statement.period_end_utc.astimezone(tz).date() + timedelta(days=1)).isoformat()
@@ -82,6 +83,7 @@ def compute_report_for_statement(
         refuels=refuels,
         config=config,
         manual_mileage=manual_mileage,
+        companion_samples=companion_samples,
     )
 
 

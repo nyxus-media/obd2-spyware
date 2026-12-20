@@ -37,6 +37,7 @@ from mazda_fuel_advisor.enrichment import (
 from mazda_fuel_advisor.models import (
     CompanionSample,
     NotificationEvent,
+    OfferCapture,
     RankedStation,
     RefuelEvent,
     TelemetryReading,
@@ -70,10 +71,11 @@ from mazda_fuel_advisor.trip_analytics import evaluate_vehicle_health
 
 
 class CompanionBatchRequest(BaseModel):
-    """Batched Pixel companion sensor samples and notification events."""
+    """Batched Pixel companion sensor samples, notification events, and offer captures."""
 
     samples: list[CompanionSample] = Field(default_factory=list)
     notifications: list[NotificationEvent] = Field(default_factory=list)
+    offer_captures: list[OfferCapture] = Field(default_factory=list)
 
 
 class TelemetryBatchRequest(BaseModel):
@@ -429,12 +431,23 @@ def create_app(
         batch = CompanionBatchRequest.model_validate(payload_dict)
         s_ins, s_skip = store.upsert_companion_samples_batch(batch.samples)
         n_ins, n_skip = store.upsert_notification_events_batch(batch.notifications)
+        o_ins, o_skip = store.upsert_offer_captures_batch(batch.offer_captures)
         return {
             "status": "ok",
             "samples_inserted": s_ins,
             "samples_skipped": s_skip,
             "notifications_inserted": n_ins,
             "notifications_skipped": n_skip,
+            "offers_inserted": o_ins,
+            "offers_skipped": o_skip,
+        }
+
+    @app.get("/api/v1/companion/offers", dependencies=[Depends(verify_api_key)])
+    async def list_companion_offers(limit: int = 100) -> dict[str, Any]:
+        rows = store.list_offer_captures(limit=limit)
+        return {
+            "count": len(rows),
+            "offers": [r.model_dump(mode="json") for r in rows],
         }
 
     def _sync_obd_sheets(days: int = 90) -> dict[str, Any]:
@@ -615,17 +628,26 @@ def create_app(
         )
 
         trip_miles = round(req.trip_miles, 1) if req.trip_miles is not None else None
-        derived_odo = (
-            round(req.odometer, 1)
-            if req.odometer is not None
-            else (
-                round(prev_odo + trip_miles, 1)
-                if prev_odo is not None and trip_miles is not None
-                else None
-            )
-        )
+        if req.odometer is not None:
+            derived_odo = round(req.odometer, 1)
+        elif (
+            trip_miles is not None
+            and trip_miles > 1000.0
+            and prev_odo is not None
+            and trip_miles > prev_odo
+        ):
+            # Guard against total odometer accidentally typed into the Trip Miles field.
+            derived_odo = trip_miles
+            delta = round(derived_odo - prev_odo, 1)
+            trip_miles = delta if delta <= 1000.0 else None
+        elif prev_odo is not None and trip_miles is not None:
+            derived_odo = round(prev_odo + trip_miles, 1)
+        else:
+            derived_odo = None
+
         if trip_miles is None and derived_odo is not None and prev_odo is not None and derived_odo > prev_odo:
-            trip_miles = round(derived_odo - prev_odo, 1)
+            delta = round(derived_odo - prev_odo, 1)
+            trip_miles = delta if delta <= 1000.0 else None
 
         raw_card = (req.card_used or "").strip()
         norm_card = normalize_card_name(raw_card) if raw_card else None

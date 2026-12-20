@@ -12,14 +12,18 @@ import com.mazdafuel.advisor.core.ObdSnapshot
 import com.mazdafuel.advisor.core.OverviewResponse
 import com.mazdafuel.advisor.core.PassiveCompanionObdAdapter
 import com.mazdafuel.advisor.core.PidProbeResult
-import com.mazdafuel.advisor.core.RefuelEntryRequestDto
+import com.mazdafuel.advisor.core.RefuelDraft
+import com.mazdafuel.advisor.core.RefuelDraftCache
 import com.mazdafuel.advisor.core.RefuelEntryResponseDto
+import com.mazdafuel.advisor.core.RefuelSubmissionCoordinator
+import com.mazdafuel.advisor.core.RefuelSubmitOutcome
 import com.mazdafuel.advisor.core.RefuelSummaryResponseDto
 import com.mazdafuel.advisor.core.SheetPreviewResponse
 import com.mazdafuel.advisor.core.SyncRepository
 import com.mazdafuel.advisor.core.TripCategory
 import com.mazdafuel.advisor.core.TripDetailResponse
 import com.mazdafuel.advisor.core.TripsResponse
+import com.mazdafuel.advisor.platform.AndroidAutoBannerNotifier
 import com.mazdafuel.advisor.platform.AppDatabase
 import com.mazdafuel.advisor.platform.AppSettingsStore
 import com.mazdafuel.advisor.platform.OkHttpApiTransport
@@ -66,6 +70,11 @@ data class MainUiState(
     val refuelSummary: RefuelSummaryResponseDto? = null,
     val lastSubmittedRefuel: RefuelEntryResponseDto? = null,
     val isSubmittingRefuel: Boolean = false,
+    val refuelDraft: RefuelDraft = RefuelDraft(),
+    val refuelValidationError: String? = null,
+    val passiveOfferCaptureEnabled: Boolean = true,
+    val mirrorNtfyToAndroidAuto: Boolean = true,
+    val mirrorNtfyOnlyInCar: Boolean = true,
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -76,6 +85,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val obdSource = PassiveCompanionObdAdapter(transport)
     private val syncRepo = SyncRepository(store, transport)
     private val vlinker = VlinkerFdBluetoothAdapter(ctx)
+    private val refuelDraftCache = RefuelDraftCache(settings.asRefuelDraftStorage())
+    private val refuelSubmitter = RefuelSubmissionCoordinator(
+        transport = transport,
+        enqueueOffline = { store.enqueueRefuel(it) },
+        draftCache = refuelDraftCache,
+    )
 
     private val _ui = MutableStateFlow(
         MainUiState(
@@ -87,6 +102,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             recordingActive = settings.recordingActive,
             obdDeviceName = settings.obdDeviceName,
             obdDeviceAddress = settings.obdDeviceAddress,
+            refuelDraft = refuelDraftCache.load(),
+            passiveOfferCaptureEnabled = settings.passiveOfferCaptureEnabled,
+            mirrorNtfyToAndroidAuto = settings.mirrorNtfyToAndroidAuto,
+            mirrorNtfyOnlyInCar = settings.mirrorNtfyOnlyInCar,
         )
     )
     val ui: StateFlow<MainUiState> = _ui.asStateFlow()
@@ -310,19 +329,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun submitRefuel(request: RefuelEntryRequestDto, onCleared: () -> Unit) {
+    fun updateRefuelDraft(transform: (RefuelDraft) -> RefuelDraft) {
+        val next = transform(_ui.value.refuelDraft)
+        refuelDraftCache.save(next)
+        _ui.update {
+            it.copy(
+                refuelDraft = next,
+                refuelValidationError = null,
+            )
+        }
+    }
+
+    fun submitRefuel() {
         viewModelScope.launch {
-            _ui.update { it.copy(isSubmittingRefuel = true) }
-            val res = transport.postRefuel(request)
-            res.fold(
-                onSuccess = { ack ->
+            _ui.update {
+                it.copy(
+                    isSubmittingRefuel = true,
+                    refuelValidationError = null,
+                )
+            }
+            when (val outcome = refuelSubmitter.submit(_ui.value.refuelDraft)) {
+                is RefuelSubmitOutcome.ValidationFailed -> {
+                    _ui.update {
+                        it.copy(
+                            isSubmittingRefuel = false,
+                            refuelValidationError = outcome.errorMessage,
+                        )
+                    }
+                }
+                is RefuelSubmitOutcome.SubmittedOnline -> {
+                    val ack = outcome.response
                     _ui.update {
                         it.copy(
                             isSubmittingRefuel = false,
                             lastSubmittedRefuel = ack,
+                            refuelDraft = outcome.resetDraft,
+                            refuelValidationError = null,
                         )
                     }
-                    onCleared()
                     val msg = if (ack.syncedToSheets) {
                         "Fill-up saved & synced to sheet ($${"%.2f".format(ack.totalCostUsd)})"
                     } else {
@@ -331,14 +375,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     toast(msg)
                     loadRefuelSummary()
                     loadSheetPreview()
-                },
-                onFailure = {
-                    store.enqueueRefuel(request)
-                    _ui.update { it.copy(isSubmittingRefuel = false) }
-                    onCleared()
+                }
+                is RefuelSubmitOutcome.QueuedOffline -> {
+                    _ui.update {
+                        it.copy(
+                            isSubmittingRefuel = false,
+                            refuelDraft = outcome.resetDraft,
+                            refuelValidationError = null,
+                        )
+                    }
                     toast("PC unreachable: fill-up queued for sync")
-                },
-            )
+                }
+            }
         }
     }
 
@@ -387,6 +435,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     toast("Timeline upload failed: ${err.message ?: err.javaClass.simpleName}")
                 },
             )
+        }
+    }
+
+    fun setPassiveOfferCapture(enabled: Boolean) {
+        settings.passiveOfferCaptureEnabled = enabled
+        _ui.update { it.copy(passiveOfferCaptureEnabled = enabled) }
+        toast(if (enabled) "Passive offer capture enabled" else "Passive offer capture paused")
+    }
+
+    fun setMirrorNtfyToAndroidAuto(enabled: Boolean) {
+        settings.mirrorNtfyToAndroidAuto = enabled
+        _ui.update { it.copy(mirrorNtfyToAndroidAuto = enabled) }
+        toast(if (enabled) "ntfy -> Android Auto mirroring enabled" else "ntfy -> Android Auto mirroring paused")
+    }
+
+    fun setMirrorNtfyOnlyInCar(enabled: Boolean) {
+        settings.mirrorNtfyOnlyInCar = enabled
+        _ui.update { it.copy(mirrorNtfyOnlyInCar = enabled) }
+        toast(if (enabled) "ntfy mirroring limited to Android Auto" else "ntfy mirroring active everywhere")
+    }
+
+    fun sendTestAndroidAutoBanner() {
+        val posted = AndroidAutoBannerNotifier.postTestBanner(ctx)
+        if (posted) {
+            toast("Sent Android Auto MessagingStyle test banner")
+        } else {
+            toast("Notification permission required to post Android Auto banner")
         }
     }
 }

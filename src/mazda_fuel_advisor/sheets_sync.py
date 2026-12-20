@@ -764,6 +764,8 @@ _DELIVERY_ORDERS_HEADERS = [
     "Dropoff Source",
     "Notes",
     "Order Key (UTC)",
+    "Miles",
+    "$/mi",
 ]
 
 
@@ -778,6 +780,12 @@ def build_delivery_orders_rows(
         local_dt = _local_dt(order["order_event_at"], tz)
         day_abbr = local_dt.strftime("%a")
         day_type = "Weekend" if local_dt.weekday() >= 5 else "Weekday"
+        miles_raw = order.get("miles")
+        miles_cell: Any = (
+            round(float(miles_raw), 2)
+            if miles_raw is not None and float(miles_raw) > 0.0
+            else ""
+        )
         rows.append(
             [
                 local_dt.date().isoformat(),
@@ -797,6 +805,63 @@ def build_delivery_orders_rows(
                 order.get("dropoff_source") or "unassigned",
                 order.get("manual_notes") or "",
                 str(order["order_event_at"]),
+                miles_cell,
+                f'=IF(R{idx}>0,K{idx}/R{idx},"")',
+            ]
+        )
+    return rows
+
+
+_DOW_ORDER = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_BLOCK_ORDER = ("breakfast", "lunch", "afternoon", "dinner", "late_night", "overnight")
+
+
+def _build_delivery_orders_rollup_section(
+    title: str,
+    keys: Sequence[str],
+    filter_col_letter: str,
+    start_row_1based: int,
+) -> list[list[Any]]:
+    """Build a 15-column live formula rollup section over Delivery Orders."""
+    rows: list[list[Any]] = [
+        [
+            title,
+            "Orders",
+            "Tipped Orders",
+            "Tip Rate (%)",
+            "Total Base ($)",
+            "Total Tips ($)",
+            "Total Payout ($)",
+            "Avg Base ($)",
+            "Avg Tip ($)",
+            "Median Tip ($)",
+            "P75 Tip ($)",
+            "Avg Total ($)",
+            "Tip Share (%)",
+            "GPS Miles",
+            "$/mi (Excl. Incentives)",
+        ]
+    ]
+    col_rng = f"'Delivery Orders'!${filter_col_letter}$2:${filter_col_letter}"
+    for offset, key in enumerate(keys):
+        r = start_row_1based + 1 + offset
+        rows.append(
+            [
+                key,
+                f"=COUNTIF({col_rng}, A{r})",
+                f"=COUNTIFS({col_rng}, A{r}, 'Delivery Orders'!$J$2:$J, \">0\")",
+                f"=IFERROR(C{r}/B{r},0)",
+                f"=SUMIF({col_rng}, A{r}, 'Delivery Orders'!$I$2:$I)",
+                f"=SUMIF({col_rng}, A{r}, 'Delivery Orders'!$J$2:$J)",
+                f"=SUMIF({col_rng}, A{r}, 'Delivery Orders'!$K$2:$K)",
+                f"=IFERROR(E{r}/B{r},0)",
+                f"=IFERROR(F{r}/B{r},0)",
+                f"=IFERROR(MEDIAN(FILTER('Delivery Orders'!$J$2:$J, {col_rng}=A{r})),0)",
+                f"=IFERROR(PERCENTILE(FILTER('Delivery Orders'!$J$2:$J, {col_rng}=A{r}), 0.75),0)",
+                f"=IFERROR(G{r}/B{r},0)",
+                f"=IFERROR(F{r}/G{r},0)",
+                f"=SUMIF({col_rng}, A{r}, 'Delivery Orders'!$R$2:$R)",
+                f'=IF(N{r}>0,SUMIFS(\'Delivery Orders\'!$K$2:$K,{col_rng},A{r},\'Delivery Orders\'!$R$2:$R,">0")/N{r},"")',
             ]
         )
     return rows
@@ -806,17 +871,29 @@ def build_tip_metrics_rows(
     dropoff_analytics: dict[str, Any],
     pickup_analytics: dict[str, Any],
     tz_name: str = "America/New_York",
+    *,
+    dow_block_analytics: dict[str, Any] | None = None,
 ) -> list[list[Any]]:
-    """Build the Tip Metrics tab with live block/season formula rollups and area breakdowns."""
+    """Build the Tip Metrics tab with live block/season/day-of-week rollups and area breakdowns."""
     tz = ZoneInfo(tz_name)
     now_local = datetime.now(timezone.utc).astimezone(tz).strftime("%Y-%m-%d %H:%M %Z")
     rows: list[list[Any]] = [
-        ["Uber Eats Tip Metrics by Delivery Area, Time-of-Day Block, and Season", "", f"Last Synced: {now_local}"],
+        ["Uber Eats Tip Metrics by Day of Week, Delivery Area, Time-of-Day Block, and Season", "", f"Last Synced: {now_local}"],
         [],
-        ["Live Rollup by Time-of-Day Block", "Orders", "Tipped Orders", "Tip Rate (%)", "Total Tips ($)", "Avg Tip ($)", "Avg Total ($)", "Tip Share (%)"],
+        [
+            "Live Rollup by Time-of-Day Block",
+            "Orders",
+            "Tipped Orders",
+            "Tip Rate (%)",
+            "Total Tips ($)",
+            "Avg Tip ($)",
+            "Avg Total ($)",
+            "Tip Share (%)",
+            "GPS Miles",
+            "$/mi (Excl. Incentives)",
+        ],
     ]
-    blocks = ("breakfast", "lunch", "afternoon", "dinner", "late_night", "overnight")
-    for r_offset, blk in enumerate(blocks):
+    for r_offset, blk in enumerate(_BLOCK_ORDER):
         r = 4 + r_offset
         rows.append(
             [
@@ -828,13 +905,26 @@ def build_tip_metrics_rows(
                 f"=IFERROR(E{r}/B{r},0)",
                 f"=IFERROR(SUMIF('Delivery Orders'!$E$2:$E, A{r}, 'Delivery Orders'!$K$2:$K)/B{r},0)",
                 f"=IFERROR(E{r}/SUMIF('Delivery Orders'!$E$2:$E, A{r}, 'Delivery Orders'!$K$2:$K),0)",
+                f"=SUMIF('Delivery Orders'!$E$2:$E, A{r}, 'Delivery Orders'!$R$2:$R)",
+                f'=IF(I{r}>0,SUMIFS(\'Delivery Orders\'!$K$2:$K,\'Delivery Orders\'!$E$2:$E,A{r},\'Delivery Orders\'!$R$2:$R,">0")/I{r},"")',
             ]
         )
 
     rows.extend(
         [
             [],
-            ["Live Rollup by Season", "Orders", "Tipped Orders", "Tip Rate (%)", "Total Tips ($)", "Avg Tip ($)", "Avg Total ($)", "Tip Share (%)"],
+            [
+                "Live Rollup by Season",
+                "Orders",
+                "Tipped Orders",
+                "Tip Rate (%)",
+                "Total Tips ($)",
+                "Avg Tip ($)",
+                "Avg Total ($)",
+                "Tip Share (%)",
+                "GPS Miles",
+                "$/mi (Excl. Incentives)",
+            ],
         ]
     )
     season_start = len(rows) + 1
@@ -850,6 +940,94 @@ def build_tip_metrics_rows(
                 f"=IFERROR(E{r}/B{r},0)",
                 f"=IFERROR(SUMIF('Delivery Orders'!$F$2:$F, A{r}, 'Delivery Orders'!$K$2:$K)/B{r},0)",
                 f"=IFERROR(E{r}/SUMIF('Delivery Orders'!$F$2:$F, A{r}, 'Delivery Orders'!$K$2:$K),0)",
+                f"=SUMIF('Delivery Orders'!$F$2:$F, A{r}, 'Delivery Orders'!$R$2:$R)",
+                f'=IF(I{r}>0,SUMIFS(\'Delivery Orders\'!$K$2:$K,\'Delivery Orders\'!$F$2:$F,A{r},\'Delivery Orders\'!$R$2:$R,">0")/I{r},"")',
+            ]
+        )
+
+    rows.append([])
+    rows.extend(
+        _build_delivery_orders_rollup_section(
+            "Live Rollup by Day of Week",
+            _DOW_ORDER,
+            "C",
+            len(rows) + 1,
+        )
+    )
+    rows.append([])
+    rows.extend(
+        _build_delivery_orders_rollup_section(
+            "Live Rollup by Day Type",
+            ("Weekday", "Weekend"),
+            "D",
+            len(rows) + 1,
+        )
+    )
+
+    dow_rank = {d: i for i, d in enumerate(_DOW_ORDER)}
+    blk_rank = {b: i for i, b in enumerate(_BLOCK_ORDER)}
+    dow_buckets = sorted(
+        (dow_block_analytics or {}).get("buckets") or [],
+        key=lambda b: (
+            dow_rank.get(str(b.get("day_of_week", "")), 99),
+            blk_rank.get(str(b.get("time_of_day_block", "")), 99),
+        ),
+    )
+    rows.extend(
+        [
+            [],
+            ["Day of Week x Time-of-Day Block"],
+            [
+                "Day",
+                "Time Block",
+                "Orders",
+                "Tipped",
+                "Tip Rate (%)",
+                "Total Base ($)",
+                "Total Tip ($)",
+                "Total Payout ($)",
+                "Avg Tip ($)",
+                "Median Tip ($)",
+                "P75 Tip ($)",
+                "Avg Total ($)",
+                "Tip Share (%)",
+                "GPS Miles",
+                "$/mi",
+            ],
+        ]
+    )
+    for b in dow_buckets:
+        ord_cnt = int(b.get("order_count", 0))
+        tot_base = (
+            float(b["total_base_fare_usd"])
+            if b.get("total_base_fare_usd") is not None
+            else float(b.get("avg_base_fare_usd", 0.0)) * ord_cnt
+        )
+        tot_tip = float(b.get("total_tip_usd", 0.0))
+        tot_payout = (
+            float(b["total_payout_usd"])
+            if b.get("total_payout_usd") is not None
+            else tot_base + tot_tip
+        )
+        tot_mi = b.get("total_miles")
+        dpm = b.get("earnings_per_mile_usd")
+        rows.append(
+            [
+                b.get("day_of_week", ""),
+                b.get("time_of_day_block", ""),
+                ord_cnt,
+                b.get("tipped_order_count", 0),
+                round(float(b.get("tip_rate_pct", 0.0)) / 100.0, 4),
+                round(tot_base, 2),
+                round(tot_tip, 2),
+                round(tot_payout, 2),
+                round(float(b.get("avg_tip_usd", 0.0)), 2),
+                round(float(b.get("median_tip_usd", 0.0)), 2),
+                round(float(b.get("p75_tip_usd", 0.0)), 2),
+                round(float(b.get("avg_total_payout_usd", 0.0)), 2),
+                round(float(b.get("tip_share_pct", 0.0)) / 100.0, 4),
+                round(float(tot_mi), 2) if tot_mi is not None else "",
+                round(float(dpm), 2) if dpm is not None else "",
             ]
         )
 
@@ -867,6 +1045,8 @@ def build_tip_metrics_rows(
         "Avg Base ($)",
         "Avg Total ($)",
         "Tip Share (%)",
+        "GPS Miles",
+        "$/mi",
     ]
 
     for title, payload in (
@@ -875,6 +1055,8 @@ def build_tip_metrics_rows(
     ):
         rows.extend([[], [title], bucket_headers])
         for b in payload.get("buckets") or []:
+            tot_mi = b.get("total_miles")
+            dpm = b.get("earnings_per_mile_usd")
             rows.append(
                 [
                     b.get("area", ""),
@@ -890,6 +1072,8 @@ def build_tip_metrics_rows(
                     round(float(b.get("avg_base_fare_usd", 0.0)), 2),
                     round(float(b.get("avg_total_payout_usd", 0.0)), 2),
                     round(float(b.get("tip_share_pct", 0.0)) / 100.0, 4),
+                    round(float(tot_mi), 2) if tot_mi is not None else "",
+                    round(float(dpm), 2) if dpm is not None else "",
                 ]
             )
     return rows
@@ -921,19 +1105,30 @@ def build_shifts_and_weeks_rows(
             "IRS Deduction ($)",
             "Est. Tax Reserve ($)",
             "Status",
+            "Incentives ($)",
+            "$/mi (Excl. Incentives)",
         ],
     ]
-    shift_rows: list[list[Any]] = []
+    shift_entries: list[tuple[datetime, datetime, list[Any]]] = []
     for rep in earnings_summary.get("reports") or []:
+        gross_v = float(rep.get("gross_earnings_usd", 0.0))
+        base_v = float(rep.get("base_fare_usd", 0.0))
+        tip_v = float(rep.get("tip_usd", 0.0))
+        promo_v = (
+            float(rep["promo_other_earnings_usd"])
+            if rep.get("promo_other_earnings_usd") is not None
+            else max(0.0, round(gross_v - base_v - tip_v, 2))
+        )
+        rep_dpm = rep.get("earnings_per_mile_usd")
         rows.append(
             [
                 rep.get("week_start_local", ""),
                 rep.get("delivery_count", 0),
                 rep.get("shift_count", 0),
                 round(float(rep.get("active_hours", 0.0)), 2),
-                round(float(rep.get("gross_earnings_usd", 0.0)), 2),
-                round(float(rep.get("base_fare_usd", 0.0)), 2),
-                round(float(rep.get("tip_usd", 0.0)), 2),
+                round(gross_v, 2),
+                round(base_v, 2),
+                round(tip_v, 2),
                 round(float(rep.get("oip_insurance_usd", 0.0)), 2),
                 rep.get("tax_deductible_miles") if rep.get("tax_deductible_miles") is not None else "",
                 rep.get("shift_bookend_miles") if rep.get("shift_bookend_miles") is not None else "",
@@ -944,31 +1139,132 @@ def build_shifts_and_weeks_rows(
                 rep.get("irs_mileage_deduction_usd") if rep.get("irs_mileage_deduction_usd") is not None else "",
                 rep.get("estimated_tax_reserve_usd") if rep.get("estimated_tax_reserve_usd") is not None else "",
                 rep.get("data_status", ""),
+                round(promo_v, 2),
+                round(float(rep_dpm), 2) if rep_dpm is not None else "",
             ]
         )
         for sh in rep.get("shifts") or []:
             s_local = _local_dt(sh["start_utc"], tz)
             e_local = _local_dt(sh["end_utc"], tz)
             hrs = round(max(0.0, (e_local - s_local).total_seconds()) / 3600.0, 2)
-            shift_rows.append(
-                [
-                    s_local.date().isoformat(),
-                    s_local.strftime("%H:%M"),
-                    e_local.strftime("%H:%M"),
-                    hrs,
-                    sh.get("delivery_count", 0),
-                    round(float(sh.get("gross_earnings_usd", 0.0)), 2),
-                    sh.get("active_delivery_miles") if sh.get("active_delivery_miles") is not None else "",
-                    sh.get("in_shift_deadhead_miles") if sh.get("in_shift_deadhead_miles") is not None else "",
-                    sh.get("shift_bookend_miles") if sh.get("shift_bookend_miles") is not None else "",
-                    sh.get("net_fuel_cost_usd") if sh.get("net_fuel_cost_usd") is not None else "",
-                    round(float(sh.get("cash_flow_net_usd", 0.0)), 2),
-                    round(float(sh.get("cash_flow_net_per_hr", 0.0)), 2),
-                ]
+            end_label = (
+                e_local.strftime("%Y-%m-%d %H:%M")
+                if e_local.date() != s_local.date()
+                else e_local.strftime("%H:%M")
             )
+            sh_base = round(float(sh.get("base_fare_usd", 0.0)), 2)
+            sh_tip = round(float(sh.get("tip_usd", 0.0)), 2)
+            sh_gross = round(float(sh.get("gross_earnings_usd", 0.0)), 2)
+            sh_order_earn = round(
+                float(
+                    sh["order_earnings_usd"]
+                    if sh.get("order_earnings_usd") is not None
+                    else sh_gross
+                ),
+                2,
+            )
+            sh_inc = round(float(sh.get("incentives_usd", 0.0)), 2)
+            sh_tax_mi = sh.get("tax_deductible_miles")
+            shift_entries.append(
+                (
+                    s_local,
+                    e_local,
+                    [
+                        s_local.date().isoformat(),
+                        s_local.strftime("%H:%M"),
+                        end_label,
+                        hrs,
+                        sh.get("delivery_count", 0),
+                        sh_gross,
+                        sh.get("active_delivery_miles") if sh.get("active_delivery_miles") is not None else "",
+                        sh.get("in_shift_deadhead_miles") if sh.get("in_shift_deadhead_miles") is not None else "",
+                        sh.get("shift_bookend_miles") if sh.get("shift_bookend_miles") is not None else "",
+                        sh.get("net_fuel_cost_usd") if sh.get("net_fuel_cost_usd") is not None else "",
+                        round(float(sh.get("cash_flow_net_usd", 0.0)), 2),
+                        round(float(sh.get("cash_flow_net_per_hr", 0.0)), 2),
+                        sh_order_earn,
+                        sh_inc,
+                        round(float(sh_tax_mi), 2) if sh_tax_mi is not None else "",
+                    ],
+                    s_local.strftime("%a"),
+                    "Weekend" if s_local.weekday() >= 5 else "Weekday",
+                    sh_base,
+                    sh_tip,
+                )
+            )
+
+    shift_entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    # 10-row Day-of-Week section (blank + title + header + 7 Mon-Sun rows) + 3-row Individual Shifts header (blank + title + header)
+    shifts_data_start = len(rows) + 10 + 4
+    s = shifts_data_start
+    day_rng = f"$Q${s}:$Q"
+
+    dow_rows: list[list[Any]] = [
+        [],
+        ["Live Rollup: Shifts by Day of Week"],
+        [
+            "Day",
+            "Shifts",
+            "Hours",
+            "Deliveries",
+            "Deliveries/hr",
+            "Gross ($)",
+            "Base ($)",
+            "Tips ($)",
+            "Incentives ($)",
+            "Tip Share (%)",
+            "Avg Tips/Shift ($)",
+            "Avg Tips/hr ($)",
+            "Total Miles",
+            "Net Fuel ($)",
+            "Cash-Flow Net ($)",
+            "Net $/hr",
+            "$/mi (Excl. Incentives)",
+        ],
+    ]
+    dow_first_row = len(rows) + len(dow_rows) + 1
+    for offset, day_name in enumerate(_DOW_ORDER):
+        r = dow_first_row + offset
+        dow_rows.append(
+            [
+                day_name,
+                f"=COUNTIF({day_rng}, A{r})",
+                f"=SUMIF({day_rng}, A{r}, $D${s}:$D)",
+                f"=SUMIF({day_rng}, A{r}, $E${s}:$E)",
+                f"=IFERROR(D{r}/C{r},0)",
+                f"=SUMIF({day_rng}, A{r}, $F${s}:$F)",
+                f"=SUMIF({day_rng}, A{r}, $S${s}:$S)",
+                f"=SUMIF({day_rng}, A{r}, $T${s}:$T)",
+                f"=SUMIF({day_rng}, A{r}, $N${s}:$N)",
+                f"=IFERROR(H{r}/(G{r}+H{r}),0)",
+                f"=IFERROR(H{r}/B{r},0)",
+                f"=IFERROR(H{r}/C{r},0)",
+                f"=SUMIF({day_rng}, A{r}, $O${s}:$O)",
+                f"=SUMIF({day_rng}, A{r}, $J${s}:$J)",
+                f"=SUMIF({day_rng}, A{r}, $K${s}:$K)",
+                f"=IFERROR(O{r}/C{r},0)",
+                f'=IF(M{r}>0,SUMIFS($M${s}:$M,{day_rng},A{r},$O${s}:$O,">0")/M{r},"")',
+            ]
+        )
+
+    shift_rows: list[list[Any]] = []
+    for idx, (_, _, base_row, day_abbr, day_type, sh_base, sh_tip) in enumerate(shift_entries):
+        r = shifts_data_start + idx
+        shift_rows.append(
+            [
+                *base_row,
+                f'=IF(O{r}>0,M{r}/O{r},"")',
+                day_abbr,
+                day_type,
+                sh_base,
+                sh_tip,
+                f"=IFERROR(T{r}/M{r},0)",
+            ]
+        )
 
     rows.extend(
         [
+            *dow_rows,
             [],
             ["Individual Shifts"],
             [
@@ -984,6 +1280,15 @@ def build_shifts_and_weeks_rows(
                 "Net Fuel ($)",
                 "Cash-Flow Net ($)",
                 "Net $/hr",
+                "Order Earnings ($)",
+                "Incentives ($)",
+                "Total Miles",
+                "$/mi (Excl. Incentives)",
+                "Day",
+                "Day Type",
+                "Base ($)",
+                "Tips ($)",
+                "Tip Share (%)",
             ],
             *shift_rows,
         ]
@@ -1261,12 +1566,17 @@ def build_area_aliases_rows(
 def build_analytics_dashboard_rows(
     overview: dict[str, Any] | None = None,
     tz_name: str = "America/New_York",
+    *,
+    weeks_end_row: int = 20,
+    shifts_start_row: int = 19,
+    dow_shifts_start_row: int = 8,
 ) -> list[list[Any]]:
     """Build the Dashboard tab driven by live cross-tab Google Sheets formulas."""
     tz = ZoneInfo(tz_name)
     now_local = datetime.now(timezone.utc).astimezone(tz).strftime("%Y-%m-%d %H:%M %Z")
     cal = (overview or {}).get("calibration") or {}
     rolling_mpg = (overview or {}).get("rolling_tank_mpg")
+    dow_shifts_end_row = dow_shifts_start_row + 6
     return [
         ["Uber Eats & Mazda3 Analytics Dashboard", "", f"Last Synced: {now_local}"],
         [],
@@ -1280,9 +1590,44 @@ def build_analytics_dashboard_rows(
         ["Overall Avg Tip ($)", "=IFERROR(B9/B4,0)", "All Orders"],
         ["Weekday Avg Tip ($)", "=IFERROR(AVERAGEIF('Delivery Orders'!$D$2:$D, \"Weekday\", 'Delivery Orders'!$J$2:$J),0)", "Mon-Fri"],
         ["Weekend Avg Tip ($)", "=IFERROR(AVERAGEIF('Delivery Orders'!$D$2:$D, \"Weekend\", 'Delivery Orders'!$J$2:$J),0)", "Sat-Sun"],
-        ["Avg Weekly Net $/hr", "=IFERROR(AVERAGE('Shifts & Weeks'!$M$3:$M$20),0)", "Shifts & Weeks"],
-        ["Total IRS Mileage Deduction ($)", "=SUM('Shifts & Weeks'!$O$3:$O$20)", "Shifts & Weeks"],
-        ["Total Est. Tax Reserve ($)", "=SUM('Shifts & Weeks'!$P$3:$P$20)", "Shifts & Weeks"],
+        ["Avg Weekly Net $/hr", f"=IFERROR(AVERAGE('Shifts & Weeks'!$M$3:$M${weeks_end_row}),0)", "Shifts & Weeks"],
+        [
+            "Overall $/mi (Excl. Incentives)",
+            f"=IFERROR(SUMIFS('Shifts & Weeks'!$M${shifts_start_row}:$M$500, 'Shifts & Weeks'!$O${shifts_start_row}:$O$500, \">0\")/SUM('Shifts & Weeks'!$O${shifts_start_row}:$O$500),0)",
+            "Order earnings / shift miles",
+        ],
+        [
+            "Avg Shift $/mi (Excl. Incentives)",
+            f"=IFERROR(AVERAGE('Shifts & Weeks'!$P${shifts_start_row}:$P$500),0)",
+            "Shifts with mileage",
+        ],
+        [
+            "Best Time-of-Day Block ($/mi)",
+            "=IFERROR(INDEX('Tip Metrics'!$A$4:$A$9, MATCH(MAX('Tip Metrics'!$J$4:$J$9), 'Tip Metrics'!$J$4:$J$9, 0)), \"--\")",
+            "Tip Metrics",
+        ],
+        [
+            "Best Day of Week (Avg Tip $)",
+            "=IF(MAX('Tip Metrics'!$I$18:$I$24)>0, INDEX('Tip Metrics'!$A$18:$A$24, MATCH(MAX('Tip Metrics'!$I$18:$I$24), 'Tip Metrics'!$I$18:$I$24, 0)), \"--\")",
+            "Tip Metrics (Mon-Sun)",
+        ],
+        [
+            "Best Day of Week (Total Tips $)",
+            "=IF(MAX('Tip Metrics'!$F$18:$F$24)>0, INDEX('Tip Metrics'!$A$18:$A$24, MATCH(MAX('Tip Metrics'!$F$18:$F$24), 'Tip Metrics'!$F$18:$F$24, 0)), \"--\")",
+            "Tip Metrics (Mon-Sun)",
+        ],
+        [
+            "Best Day of Week ($/mi)",
+            "=IF(MAX('Tip Metrics'!$O$18:$O$24)>0, INDEX('Tip Metrics'!$A$18:$A$24, MATCH(MAX('Tip Metrics'!$O$18:$O$24), 'Tip Metrics'!$O$18:$O$24, 0)), \"--\")",
+            "Tip Metrics (Mon-Sun)",
+        ],
+        [
+            "Best Day of Week (Net $/hr)",
+            f"=IF(MAX('Shifts & Weeks'!$P${dow_shifts_start_row}:$P${dow_shifts_end_row})>0, INDEX('Shifts & Weeks'!$A${dow_shifts_start_row}:$A${dow_shifts_end_row}, MATCH(MAX('Shifts & Weeks'!$P${dow_shifts_start_row}:$P${dow_shifts_end_row}), 'Shifts & Weeks'!$P${dow_shifts_start_row}:$P${dow_shifts_end_row}, 0)), \"--\")",
+            "Shifts & Weeks (Mon-Sun)",
+        ],
+        ["Total IRS Mileage Deduction ($)", f"=SUM('Shifts & Weeks'!$O$3:$O${weeks_end_row})", "Shifts & Weeks"],
+        ["Total Est. Tax Reserve ($)", f"=SUM('Shifts & Weeks'!$P$3:$P${weeks_end_row})", "Shifts & Weeks"],
         [],
         ["Car & Idle-vs.-Start KPIs", "Value", "Notes"],
         ["Rolling Tank MPG (Pump)", round(float(rolling_mpg), 2) if rolling_mpg else "", "Pump odometer window"],
@@ -1295,6 +1640,822 @@ def build_analytics_dashboard_rows(
         ["Idle Share of Total Fuel (%)", "='Idle vs. Start'!B19", "Idle vs. Start"],
         ["Total Idle Cost in Window ($)", "='Idle vs. Start'!B17", "Idle vs. Start"],
     ]
+
+
+def _grid_range(
+    sheet_id: int,
+    start_row: int,
+    end_row: int,
+    start_col: int,
+    end_col: int,
+) -> dict[str, int]:
+    return {
+        "sheetId": sheet_id,
+        "startRowIndex": start_row,
+        "endRowIndex": end_row,
+        "startColumnIndex": start_col,
+        "endColumnIndex": end_col,
+    }
+
+
+def _repeat_cell(
+    sheet_id: int,
+    start_row: int,
+    end_row: int,
+    start_col: int,
+    end_col: int,
+    cell_format: dict[str, Any],
+    fields: str,
+) -> dict[str, Any]:
+    return {
+        "repeatCell": {
+            "range": _grid_range(sheet_id, start_row, end_row, start_col, end_col),
+            "cell": {"userEnteredFormat": cell_format},
+            "fields": fields,
+        }
+    }
+
+
+def _num_fmt_req(
+    sheet_id: int,
+    start_row: int,
+    end_row: int,
+    start_col: int,
+    end_col: int,
+    pattern: str,
+    fmt_type: str = "NUMBER",
+) -> dict[str, Any]:
+    return _repeat_cell(
+        sheet_id,
+        start_row,
+        end_row,
+        start_col,
+        end_col,
+        {"numberFormat": {"type": fmt_type, "pattern": pattern}},
+        "userEnteredFormat.numberFormat",
+    )
+
+
+def _rgb(r: float, g: float, b: float) -> dict[str, float]:
+    return {"red": r, "green": g, "blue": b}
+
+
+def _chart_spec(
+    *,
+    title: str,
+    chart_type: str,
+    domain_range: dict[str, int],
+    series_defs: list[dict[str, Any]],
+    bottom_title: str = "",
+    left_title: str = "",
+    right_title: str | None = None,
+    header_count: int = 1,
+) -> dict[str, Any]:
+    axes: list[dict[str, Any]] = [
+        {
+            "position": "BOTTOM_AXIS",
+            "title": bottom_title,
+            "format": {"fontFamily": "Roboto"},
+            "viewWindowOptions": {},
+        },
+        {
+            "position": "LEFT_AXIS",
+            "title": left_title,
+            "format": {"fontFamily": "Roboto"},
+            "viewWindowOptions": {},
+        },
+    ]
+    if right_title is not None:
+        axes.append(
+            {
+                "position": "RIGHT_AXIS",
+                "title": right_title,
+                "format": {"fontFamily": "Roboto"},
+                "viewWindowOptions": {},
+            }
+        )
+
+    series_list: list[dict[str, Any]] = []
+    for sd in series_defs:
+        entry: dict[str, Any] = {
+            "series": {"sourceRange": {"sources": [sd["range"]]}},
+            "targetAxis": sd.get("axis", "LEFT_AXIS"),
+            "color": sd["color"],
+            "colorStyle": {"rgbColor": sd["color"]},
+        }
+        if sd.get("type"):
+            entry["type"] = sd["type"]
+        series_list.append(entry)
+
+    return {
+        "title": title,
+        "basicChart": {
+            "chartType": chart_type,
+            "legendPosition": "BOTTOM_LEGEND",
+            "axis": axes,
+            "domains": [{"domain": {"sourceRange": {"sources": [domain_range]}}}],
+            "series": series_list,
+            "headerCount": header_count,
+        },
+        "hiddenDimensionStrategy": "SKIP_HIDDEN_ROWS_AND_COLUMNS",
+        "titleTextFormat": {"fontFamily": "Roboto"},
+        "fontName": "Roboto",
+    }
+
+
+def _upsert_chart_requests(
+    existing_by_title: dict[str, int],
+    *,
+    sheet_id: int,
+    title: str,
+    spec: dict[str, Any],
+    anchor_row: int,
+    anchor_col: int,
+    width: int = 540,
+    height: int = 320,
+) -> list[dict[str, Any]]:
+    overlay = {
+        "anchorCell": {
+            "sheetId": sheet_id,
+            "rowIndex": anchor_row,
+            "columnIndex": anchor_col,
+        },
+        "widthPixels": width,
+        "heightPixels": height,
+    }
+    chart_id = existing_by_title.get(title)
+    if chart_id is not None:
+        return [
+            {"updateChartSpec": {"chartId": chart_id, "spec": spec}},
+            {
+                "updateEmbeddedObjectPosition": {
+                    "objectId": chart_id,
+                    "newPosition": {"overlayPosition": overlay},
+                    "fields": "*",
+                }
+            },
+        ]
+    return [
+        {
+            "addChart": {
+                "chart": {
+                    "spec": spec,
+                    "position": {"overlayPosition": overlay},
+                }
+            }
+        }
+    ]
+
+
+def build_analytics_formatting_and_chart_requests(
+    sheet_meta: dict[str, Any],
+    *,
+    dashboard_rows: list[list[Any]],
+    tip_metrics_rows: list[list[Any]],
+    delivery_orders_rows: list[list[Any]],
+    shifts_and_weeks_rows: list[list[Any]],
+) -> list[dict[str, Any]]:
+    """Build Sheets batchUpdate requests for formatting new $/mi columns and upserting charts."""
+    sheets_by_title: dict[str, dict[str, Any]] = {
+        s["properties"]["title"]: s for s in sheet_meta.get("sheets", [])
+    }
+    required = ("Dashboard", "Tip Metrics", "Delivery Orders", "Shifts & Weeks")
+    if not all(t in sheets_by_title for t in required):
+        return []
+
+    requests: list[dict[str, Any]] = []
+    min_cols_by_tab = {
+        "Dashboard": 18,
+        "Tip Metrics": 32,
+        "Delivery Orders": 32,
+        "Shifts & Weeks": 36,
+    }
+    for tab, min_cols in min_cols_by_tab.items():
+        props = sheets_by_title[tab]["properties"]
+        cur_cols = int((props.get("gridProperties") or {}).get("columnCount") or 26)
+        if cur_cols < min_cols:
+            requests.append(
+                {
+                    "updateSheetProperties": {
+                        "properties": {
+                            "sheetId": int(props["sheetId"]),
+                            "gridProperties": {"columnCount": min_cols},
+                        },
+                        "fields": "gridProperties.columnCount",
+                    }
+                }
+            )
+
+    dash_id = int(sheets_by_title["Dashboard"]["properties"]["sheetId"])
+    tip_id = int(sheets_by_title["Tip Metrics"]["properties"]["sheetId"])
+    orders_id = int(sheets_by_title["Delivery Orders"]["properties"]["sheetId"])
+    shifts_id = int(sheets_by_title["Shifts & Weeks"]["properties"]["sheetId"])
+
+    banner_fmt = {
+        "backgroundColor": _rgb(0.12156863, 0.16078432, 0.21568628),
+        "textFormat": {
+            "foregroundColor": _rgb(1.0, 1.0, 1.0),
+            "fontSize": 11,
+            "bold": True,
+        },
+    }
+    header_fmt = {
+        "backgroundColor": _rgb(0.88235295, 0.9098039, 0.9372549),
+        "textFormat": {
+            "foregroundColor": _rgb(0.05882353, 0.08627451, 0.16470589),
+            "fontSize": 10,
+            "bold": True,
+        },
+    }
+    clear_fmt = {
+        "backgroundColor": _rgb(1.0, 1.0, 1.0),
+        "textFormat": {
+            "foregroundColor": _rgb(0.0, 0.0, 0.0),
+            "fontSize": 10,
+            "bold": False,
+        },
+    }
+
+    # Dashboard formatting (handles shifted rows cleanly)
+    dash_car_header_idx = next(
+        (i for i, r in enumerate(dashboard_rows) if r and r[0] == "Car & Idle-vs.-Start KPIs"),
+        23,
+    )
+    irs_idx = next(
+        (i for i, r in enumerate(dashboard_rows) if r and r[0] == "Total IRS Mileage Deduction ($)"),
+        20,
+    )
+    requests.append(
+        _repeat_cell(
+            dash_id,
+            0,
+            max(len(dashboard_rows) + 5, 40),
+            0,
+            3,
+            clear_fmt,
+            "userEnteredFormat(backgroundColor,textFormat,numberFormat)",
+        )
+    )
+    requests.append(_repeat_cell(dash_id, 0, 1, 0, 3, banner_fmt, "userEnteredFormat(backgroundColor,textFormat)"))
+    requests.append(_repeat_cell(dash_id, 2, 3, 0, 3, header_fmt, "userEnteredFormat(backgroundColor,textFormat)"))
+    requests.append(
+        _repeat_cell(
+            dash_id,
+            dash_car_header_idx,
+            dash_car_header_idx + 1,
+            0,
+            3,
+            header_fmt,
+            "userEnteredFormat(backgroundColor,textFormat)",
+        )
+    )
+    requests.extend(
+        [
+            _num_fmt_req(dash_id, 3, 5, 1, 2, "#,##0"),
+            _num_fmt_req(dash_id, 5, 6, 1, 2, "0.00%"),
+            _num_fmt_req(dash_id, 6, 15, 1, 2, '"$"#,##0.00', "CURRENCY"),
+            _num_fmt_req(dash_id, irs_idx, irs_idx + 2, 1, 2, '"$"#,##0.00', "CURRENCY"),
+            _num_fmt_req(dash_id, dash_car_header_idx + 1, dash_car_header_idx + 2, 1, 2, "0.00"),
+            _num_fmt_req(dash_id, dash_car_header_idx + 2, dash_car_header_idx + 3, 1, 2, "0.0000"),
+            _num_fmt_req(dash_id, dash_car_header_idx + 3, dash_car_header_idx + 4, 1, 2, "0.0"),
+            _num_fmt_req(dash_id, dash_car_header_idx + 4, dash_car_header_idx + 5, 1, 2, "0.00"),
+            _num_fmt_req(dash_id, dash_car_header_idx + 5, dash_car_header_idx + 6, 1, 2, '"$"#,##0.00', "CURRENCY"),
+            _num_fmt_req(dash_id, dash_car_header_idx + 6, dash_car_header_idx + 8, 1, 2, "0.0"),
+            _num_fmt_req(dash_id, dash_car_header_idx + 8, dash_car_header_idx + 9, 1, 2, "0.00%"),
+            _num_fmt_req(dash_id, dash_car_header_idx + 9, dash_car_header_idx + 10, 1, 2, "$#,##0.00", "CURRENCY"),
+        ]
+    )
+
+    # Delivery Orders formatting
+    orders_end_row = max(2, len(delivery_orders_rows))
+    requests.extend(
+        [
+            _repeat_cell(orders_id, 0, 1, 0, 19, header_fmt, "userEnteredFormat(backgroundColor,textFormat)"),
+            _num_fmt_req(orders_id, 1, orders_end_row, 8, 11, "$#,##0.00", "CURRENCY"),
+            _num_fmt_req(orders_id, 1, orders_end_row, 11, 12, "0.0%"),
+            _num_fmt_req(orders_id, 1, orders_end_row, 17, 18, "0.00"),
+            _num_fmt_req(orders_id, 1, orders_end_row, 18, 19, "$#,##0.00", "CURRENCY"),
+        ]
+    )
+
+    # Tip Metrics formatting & dynamic bounds
+    dow_blk_title_idx = next(
+        (i for i, r in enumerate(tip_metrics_rows) if r and r[0] == "Day of Week x Time-of-Day Block"),
+        29,
+    )
+    dow_blk_header_idx = dow_blk_title_idx + 1
+    dropoff_title_idx = next(
+        (i for i, r in enumerate(tip_metrics_rows) if r and r[0] == "Dropoff Area x Block x Season"),
+        len(tip_metrics_rows),
+    )
+    dow_blk_end_row = max(dow_blk_header_idx + 1, dropoff_title_idx - 1)
+    dropoff_header_idx = dropoff_title_idx + 1 if dropoff_title_idx < len(tip_metrics_rows) else len(tip_metrics_rows)
+    pickup_title_idx = next(
+        (i for i, r in enumerate(tip_metrics_rows) if r and r[0] == "Pickup Area x Block x Season"),
+        len(tip_metrics_rows),
+    )
+    dropoff_end_row = max(dropoff_header_idx + 2, pickup_title_idx - 1)
+    pickup_header_idx = pickup_title_idx + 1 if pickup_title_idx < len(tip_metrics_rows) else len(tip_metrics_rows)
+    tip_end_row = max(len(tip_metrics_rows), dropoff_end_row)
+
+    requests.extend(
+        [
+            _repeat_cell(
+                tip_id,
+                0,
+                max(len(tip_metrics_rows) + 10, 80),
+                0,
+                15,
+                clear_fmt,
+                "userEnteredFormat(backgroundColor,textFormat,numberFormat)",
+            ),
+            _repeat_cell(tip_id, 0, 1, 0, 15, banner_fmt, "userEnteredFormat(backgroundColor,textFormat)"),
+            _repeat_cell(tip_id, 2, 3, 0, 10, header_fmt, "userEnteredFormat(backgroundColor,textFormat)"),
+            _repeat_cell(tip_id, 10, 11, 0, 10, header_fmt, "userEnteredFormat(backgroundColor,textFormat)"),
+            _repeat_cell(tip_id, 16, 17, 0, 15, header_fmt, "userEnteredFormat(backgroundColor,textFormat)"),
+            _repeat_cell(tip_id, 25, 26, 0, 15, header_fmt, "userEnteredFormat(backgroundColor,textFormat)"),
+            _repeat_cell(tip_id, dow_blk_header_idx, dow_blk_header_idx + 1, 0, 15, header_fmt, "userEnteredFormat(backgroundColor,textFormat)"),
+            # Block & Season formats
+            _num_fmt_req(tip_id, 3, 9, 1, 3, "#,##0"),
+            _num_fmt_req(tip_id, 3, 9, 3, 4, "0.0%"),
+            _num_fmt_req(tip_id, 3, 9, 4, 7, "$#,##0.00", "CURRENCY"),
+            _num_fmt_req(tip_id, 3, 9, 7, 8, "0.0%"),
+            _num_fmt_req(tip_id, 3, 9, 8, 9, "0.00"),
+            _num_fmt_req(tip_id, 3, 9, 9, 10, "$#,##0.00", "CURRENCY"),
+            _num_fmt_req(tip_id, 11, 15, 1, 3, "#,##0"),
+            _num_fmt_req(tip_id, 11, 15, 3, 4, "0.0%"),
+            _num_fmt_req(tip_id, 11, 15, 4, 7, "$#,##0.00", "CURRENCY"),
+            _num_fmt_req(tip_id, 11, 15, 7, 8, "0.0%"),
+            _num_fmt_req(tip_id, 11, 15, 8, 9, "0.00"),
+            _num_fmt_req(tip_id, 11, 15, 9, 10, "$#,##0.00", "CURRENCY"),
+            # Day of Week (17..24) & Day Type (26..28) 15-col formats
+            _num_fmt_req(tip_id, 17, 24, 1, 3, "#,##0"),
+            _num_fmt_req(tip_id, 17, 24, 3, 4, "0.0%"),
+            _num_fmt_req(tip_id, 17, 24, 4, 12, "$#,##0.00", "CURRENCY"),
+            _num_fmt_req(tip_id, 17, 24, 12, 13, "0.0%"),
+            _num_fmt_req(tip_id, 17, 24, 13, 14, "0.00"),
+            _num_fmt_req(tip_id, 17, 24, 14, 15, "$#,##0.00", "CURRENCY"),
+            _num_fmt_req(tip_id, 26, 28, 1, 3, "#,##0"),
+            _num_fmt_req(tip_id, 26, 28, 3, 4, "0.0%"),
+            _num_fmt_req(tip_id, 26, 28, 4, 12, "$#,##0.00", "CURRENCY"),
+            _num_fmt_req(tip_id, 26, 28, 12, 13, "0.0%"),
+            _num_fmt_req(tip_id, 26, 28, 13, 14, "0.00"),
+            _num_fmt_req(tip_id, 26, 28, 14, 15, "$#,##0.00", "CURRENCY"),
+        ]
+    )
+    if dow_blk_end_row > dow_blk_header_idx + 1:
+        requests.extend(
+            [
+                _num_fmt_req(tip_id, dow_blk_header_idx + 1, dow_blk_end_row, 2, 4, "#,##0"),
+                _num_fmt_req(tip_id, dow_blk_header_idx + 1, dow_blk_end_row, 4, 5, "0.0%"),
+                _num_fmt_req(tip_id, dow_blk_header_idx + 1, dow_blk_end_row, 5, 12, "$#,##0.00", "CURRENCY"),
+                _num_fmt_req(tip_id, dow_blk_header_idx + 1, dow_blk_end_row, 12, 13, "0.0%"),
+                _num_fmt_req(tip_id, dow_blk_header_idx + 1, dow_blk_end_row, 13, 14, "0.00"),
+                _num_fmt_req(tip_id, dow_blk_header_idx + 1, dow_blk_end_row, 14, 15, "$#,##0.00", "CURRENCY"),
+            ]
+        )
+    if dropoff_header_idx < len(tip_metrics_rows):
+        requests.extend(
+            [
+                _repeat_cell(tip_id, dropoff_header_idx, dropoff_header_idx + 1, 0, 15, header_fmt, "userEnteredFormat(backgroundColor,textFormat)"),
+                _num_fmt_req(tip_id, dropoff_header_idx + 1, tip_end_row, 13, 14, "0.00"),
+                _num_fmt_req(tip_id, dropoff_header_idx + 1, tip_end_row, 14, 15, "$#,##0.00", "CURRENCY"),
+            ]
+        )
+    if pickup_header_idx < len(tip_metrics_rows):
+        requests.append(
+            _repeat_cell(tip_id, pickup_header_idx, pickup_header_idx + 1, 0, 15, header_fmt, "userEnteredFormat(backgroundColor,textFormat)")
+        )
+
+    # Shifts & Weeks formatting & dynamic bounds
+    dow_shifts_title_idx = next(
+        (i for i, r in enumerate(shifts_and_weeks_rows) if r and r[0] == "Live Rollup: Shifts by Day of Week"),
+        5,
+    )
+    dow_shifts_header_idx = dow_shifts_title_idx + 1
+    dow_shifts_end_row = dow_shifts_header_idx + 8
+    shifts_header_idx = next(
+        (i for i, r in enumerate(shifts_and_weeks_rows) if r and r[0] == "Shift Date"),
+        17,
+    )
+    weeks_end_row = max(3, dow_shifts_title_idx - 1)
+    shifts_end_row = max(shifts_header_idx + 2, len(shifts_and_weeks_rows))
+    requests.extend(
+        [
+            _repeat_cell(
+                shifts_id,
+                0,
+                max(shifts_end_row + 10, 60),
+                0,
+                21,
+                clear_fmt,
+                "userEnteredFormat(backgroundColor,textFormat,numberFormat)",
+            ),
+            _repeat_cell(shifts_id, 1, 2, 0, 19, header_fmt, "userEnteredFormat(backgroundColor,textFormat)"),
+            _repeat_cell(shifts_id, dow_shifts_header_idx, dow_shifts_header_idx + 1, 0, 17, header_fmt, "userEnteredFormat(backgroundColor,textFormat)"),
+            _repeat_cell(shifts_id, shifts_header_idx, shifts_header_idx + 1, 0, 21, header_fmt, "userEnteredFormat(backgroundColor,textFormat)"),
+            # Weekly P&L formats
+            _num_fmt_req(shifts_id, 2, weeks_end_row, 3, 4, "0.00"),
+            _num_fmt_req(shifts_id, 2, weeks_end_row, 4, 8, "$#,##0.00", "CURRENCY"),
+            _num_fmt_req(shifts_id, 2, weeks_end_row, 8, 10, "0.00"),
+            _num_fmt_req(shifts_id, 2, weeks_end_row, 10, 16, "$#,##0.00", "CURRENCY"),
+            _num_fmt_req(shifts_id, 2, weeks_end_row, 17, 19, "$#,##0.00", "CURRENCY"),
+            # Shifts by Day of Week formats (cols 0..16)
+            _num_fmt_req(shifts_id, dow_shifts_header_idx + 1, dow_shifts_end_row, 1, 2, "#,##0"),
+            _num_fmt_req(shifts_id, dow_shifts_header_idx + 1, dow_shifts_end_row, 2, 3, "0.00"),
+            _num_fmt_req(shifts_id, dow_shifts_header_idx + 1, dow_shifts_end_row, 3, 4, "#,##0"),
+            _num_fmt_req(shifts_id, dow_shifts_header_idx + 1, dow_shifts_end_row, 4, 5, "0.00"),
+            _num_fmt_req(shifts_id, dow_shifts_header_idx + 1, dow_shifts_end_row, 5, 9, "$#,##0.00", "CURRENCY"),
+            _num_fmt_req(shifts_id, dow_shifts_header_idx + 1, dow_shifts_end_row, 9, 10, "0.0%"),
+            _num_fmt_req(shifts_id, dow_shifts_header_idx + 1, dow_shifts_end_row, 10, 12, "$#,##0.00", "CURRENCY"),
+            _num_fmt_req(shifts_id, dow_shifts_header_idx + 1, dow_shifts_end_row, 12, 13, "0.00"),
+            _num_fmt_req(shifts_id, dow_shifts_header_idx + 1, dow_shifts_end_row, 13, 17, "$#,##0.00", "CURRENCY"),
+            # Individual Shifts formats (cols 0..20)
+            _num_fmt_req(shifts_id, shifts_header_idx + 1, shifts_end_row, 3, 4, "0.00"),
+            _num_fmt_req(shifts_id, shifts_header_idx + 1, shifts_end_row, 5, 6, "$#,##0.00", "CURRENCY"),
+            _num_fmt_req(shifts_id, shifts_header_idx + 1, shifts_end_row, 6, 9, "0.00"),
+            _num_fmt_req(shifts_id, shifts_header_idx + 1, shifts_end_row, 9, 12, "$#,##0.00", "CURRENCY"),
+            _num_fmt_req(shifts_id, shifts_header_idx + 1, shifts_end_row, 12, 14, "$#,##0.00", "CURRENCY"),
+            _num_fmt_req(shifts_id, shifts_header_idx + 1, shifts_end_row, 14, 15, "0.00"),
+            _num_fmt_req(shifts_id, shifts_header_idx + 1, shifts_end_row, 15, 16, "$#,##0.00", "CURRENCY"),
+            _num_fmt_req(shifts_id, shifts_header_idx + 1, shifts_end_row, 18, 20, "$#,##0.00", "CURRENCY"),
+            _num_fmt_req(shifts_id, shifts_header_idx + 1, shifts_end_row, 20, 21, "0.0%"),
+        ]
+    )
+
+    def _existing_charts(tab_name: str) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for ch in sheets_by_title[tab_name].get("charts") or []:
+            t = (ch.get("spec") or {}).get("title")
+            if t and "chartId" in ch:
+                out[str(t)] = int(ch["chartId"])
+        return out
+
+    blue = _rgb(0.25882354, 0.52156866, 0.95686275)
+    emerald = _rgb(0.0627451, 0.72156864, 0.5058824)
+    amber = _rgb(0.9607843, 0.61960787, 0.039215688)
+    violet = _rgb(0.54509807, 0.36078432, 0.9647059)
+
+    dash_charts = _existing_charts("Dashboard")
+    tip_charts = _existing_charts("Tip Metrics")
+    order_charts = _existing_charts("Delivery Orders")
+    shift_charts = _existing_charts("Shifts & Weeks")
+
+    # Dashboard charts (cols E+)
+    requests.extend(
+        _upsert_chart_requests(
+            dash_charts,
+            sheet_id=dash_id,
+            title="$/mi (Excl. Incentives) by Time-of-Day Block",
+            spec=_chart_spec(
+                title="$/mi (Excl. Incentives) by Time-of-Day Block",
+                chart_type="COLUMN",
+                domain_range=_grid_range(tip_id, 2, 9, 0, 1),
+                series_defs=[{"range": _grid_range(tip_id, 2, 9, 9, 10), "color": emerald}],
+                bottom_title="Time-of-Day Block",
+                left_title="$/mi (Excl. Incentives)",
+            ),
+            anchor_row=2,
+            anchor_col=4,
+        )
+    )
+    requests.extend(
+        _upsert_chart_requests(
+            dash_charts,
+            sheet_id=dash_id,
+            title="Shift $/mi (Excl. Incentives) by Date",
+            spec=_chart_spec(
+                title="Shift $/mi (Excl. Incentives) by Date",
+                chart_type="COLUMN",
+                domain_range=_grid_range(shifts_id, shifts_header_idx, shifts_end_row, 0, 1),
+                series_defs=[{"range": _grid_range(shifts_id, shifts_header_idx, shifts_end_row, 15, 16), "color": blue}],
+                bottom_title="Shift Date",
+                left_title="$/mi (Excl. Incentives)",
+            ),
+            anchor_row=19,
+            anchor_col=4,
+        )
+    )
+    requests.extend(
+        _upsert_chart_requests(
+            dash_charts,
+            sheet_id=dash_id,
+            title="Total Tips ($) & Avg Tip ($) by Day of Week",
+            spec=_chart_spec(
+                title="Total Tips ($) & Avg Tip ($) by Day of Week",
+                chart_type="COMBO",
+                domain_range=_grid_range(tip_id, 16, 24, 0, 1),
+                series_defs=[
+                    {"range": _grid_range(tip_id, 16, 24, 5, 6), "color": blue, "type": "COLUMN", "axis": "LEFT_AXIS"},
+                    {"range": _grid_range(tip_id, 16, 24, 8, 9), "color": emerald, "type": "LINE", "axis": "RIGHT_AXIS"},
+                ],
+                bottom_title="Day of Week",
+                left_title="Total Tips ($)",
+                right_title="Avg Tip ($)",
+            ),
+            anchor_row=2,
+            anchor_col=10,
+        )
+    )
+    requests.extend(
+        _upsert_chart_requests(
+            dash_charts,
+            sheet_id=dash_id,
+            title="Shift Net $/hr & Hours by Day of Week",
+            spec=_chart_spec(
+                title="Shift Net $/hr & Hours by Day of Week",
+                chart_type="COMBO",
+                domain_range=_grid_range(shifts_id, dow_shifts_header_idx, dow_shifts_end_row, 0, 1),
+                series_defs=[
+                    {"range": _grid_range(shifts_id, dow_shifts_header_idx, dow_shifts_end_row, 15, 16), "color": emerald, "type": "COLUMN", "axis": "LEFT_AXIS"},
+                    {"range": _grid_range(shifts_id, dow_shifts_header_idx, dow_shifts_end_row, 2, 3), "color": amber, "type": "LINE", "axis": "RIGHT_AXIS"},
+                ],
+                bottom_title="Day of Week",
+                left_title="Net $/hr",
+                right_title="Hours",
+            ),
+            anchor_row=19,
+            anchor_col=10,
+        )
+    )
+
+    # Tip Metrics charts (cols Q+)
+    requests.extend(
+        _upsert_chart_requests(
+            tip_charts,
+            sheet_id=tip_id,
+            title="Orders vs. Avg Tip ($) by Time-of-Day Block",
+            spec=_chart_spec(
+                title="Orders vs. Avg Tip ($) by Time-of-Day Block",
+                chart_type="COMBO",
+                domain_range=_grid_range(tip_id, 2, 9, 0, 1),
+                series_defs=[
+                    {"range": _grid_range(tip_id, 2, 9, 1, 2), "color": blue, "type": "COLUMN", "axis": "LEFT_AXIS"},
+                    {"range": _grid_range(tip_id, 2, 9, 5, 6), "color": emerald, "type": "LINE", "axis": "RIGHT_AXIS"},
+                ],
+                bottom_title="Time-of-Day Block",
+                left_title="Order Count",
+                right_title="Avg Tip ($)",
+            ),
+            anchor_row=1,
+            anchor_col=16,
+        )
+    )
+    requests.extend(
+        _upsert_chart_requests(
+            tip_charts,
+            sheet_id=tip_id,
+            title="$/mi (Excl. Incentives) & GPS Miles by Time-of-Day Block",
+            spec=_chart_spec(
+                title="$/mi (Excl. Incentives) & GPS Miles by Time-of-Day Block",
+                chart_type="COMBO",
+                domain_range=_grid_range(tip_id, 2, 9, 0, 1),
+                series_defs=[
+                    {"range": _grid_range(tip_id, 2, 9, 9, 10), "color": emerald, "type": "COLUMN", "axis": "LEFT_AXIS"},
+                    {"range": _grid_range(tip_id, 2, 9, 8, 9), "color": amber, "type": "LINE", "axis": "RIGHT_AXIS"},
+                ],
+                bottom_title="Time-of-Day Block",
+                left_title="$/mi (Excl. Incentives)",
+                right_title="GPS Miles",
+            ),
+            anchor_row=1,
+            anchor_col=22,
+        )
+    )
+    requests.extend(
+        _upsert_chart_requests(
+            tip_charts,
+            sheet_id=tip_id,
+            title="Orders vs. Avg Tip ($) by Day of Week",
+            spec=_chart_spec(
+                title="Orders vs. Avg Tip ($) by Day of Week",
+                chart_type="COMBO",
+                domain_range=_grid_range(tip_id, 16, 24, 0, 1),
+                series_defs=[
+                    {"range": _grid_range(tip_id, 16, 24, 1, 2), "color": blue, "type": "COLUMN", "axis": "LEFT_AXIS"},
+                    {"range": _grid_range(tip_id, 16, 24, 8, 9), "color": emerald, "type": "LINE", "axis": "RIGHT_AXIS"},
+                ],
+                bottom_title="Day of Week",
+                left_title="Order Count",
+                right_title="Avg Tip ($)",
+            ),
+            anchor_row=18,
+            anchor_col=16,
+        )
+    )
+    requests.extend(
+        _upsert_chart_requests(
+            tip_charts,
+            sheet_id=tip_id,
+            title="Total Tips ($) & $/mi (Excl. Incentives) by Day of Week",
+            spec=_chart_spec(
+                title="Total Tips ($) & $/mi (Excl. Incentives) by Day of Week",
+                chart_type="COMBO",
+                domain_range=_grid_range(tip_id, 16, 24, 0, 1),
+                series_defs=[
+                    {"range": _grid_range(tip_id, 16, 24, 5, 6), "color": violet, "type": "COLUMN", "axis": "LEFT_AXIS"},
+                    {"range": _grid_range(tip_id, 16, 24, 14, 15), "color": emerald, "type": "LINE", "axis": "RIGHT_AXIS"},
+                ],
+                bottom_title="Day of Week",
+                left_title="Total Tips ($)",
+                right_title="$/mi (Excl. Incentives)",
+            ),
+            anchor_row=18,
+            anchor_col=22,
+        )
+    )
+    requests.extend(
+        _upsert_chart_requests(
+            tip_charts,
+            sheet_id=tip_id,
+            title="Dropoff Area Volume vs. Avg Tip ($)",
+            spec=_chart_spec(
+                title="Dropoff Area Volume vs. Avg Tip ($)",
+                chart_type="SCATTER",
+                domain_range=_grid_range(tip_id, dropoff_header_idx, dropoff_end_row, 3, 4),
+                series_defs=[{"range": _grid_range(tip_id, dropoff_header_idx, dropoff_end_row, 6, 7), "color": emerald}],
+                bottom_title="Orders in Area/Block",
+                left_title="Avg Tip ($)",
+            ),
+            anchor_row=35,
+            anchor_col=16,
+            height=340,
+        )
+    )
+    requests.extend(
+        _upsert_chart_requests(
+            tip_charts,
+            sheet_id=tip_id,
+            title="Dropoff Area: GPS Miles vs. $/mi (Excl. Incentives)",
+            spec=_chart_spec(
+                title="Dropoff Area: GPS Miles vs. $/mi (Excl. Incentives)",
+                chart_type="SCATTER",
+                domain_range=_grid_range(tip_id, dropoff_header_idx, dropoff_end_row, 13, 14),
+                series_defs=[{"range": _grid_range(tip_id, dropoff_header_idx, dropoff_end_row, 14, 15), "color": violet}],
+                bottom_title="GPS Miles",
+                left_title="$/mi (Excl. Incentives)",
+            ),
+            anchor_row=35,
+            anchor_col=22,
+            height=340,
+        )
+    )
+
+    # Delivery Orders charts (cols U+)
+    requests.extend(
+        _upsert_chart_requests(
+            order_charts,
+            sheet_id=orders_id,
+            title="Uber Base Fare ($) vs. Customer Tip ($)",
+            spec=_chart_spec(
+                title="Uber Base Fare ($) vs. Customer Tip ($)",
+                chart_type="SCATTER",
+                domain_range=_grid_range(orders_id, 0, orders_end_row, 8, 9),
+                series_defs=[{"range": _grid_range(orders_id, 0, orders_end_row, 9, 10), "color": blue}],
+                bottom_title="Base Fare ($)",
+                left_title="Customer Tip ($)",
+            ),
+            anchor_row=1,
+            anchor_col=20,
+            width=560,
+            height=340,
+        )
+    )
+    requests.extend(
+        _upsert_chart_requests(
+            order_charts,
+            sheet_id=orders_id,
+            title="Order Distance (mi) vs. $/mi (Excl. Incentives)",
+            spec=_chart_spec(
+                title="Order Distance (mi) vs. $/mi (Excl. Incentives)",
+                chart_type="SCATTER",
+                domain_range=_grid_range(orders_id, 0, orders_end_row, 17, 18),
+                series_defs=[{"range": _grid_range(orders_id, 0, orders_end_row, 18, 19), "color": emerald}],
+                bottom_title="Order Distance (mi)",
+                left_title="$/mi (Excl. Incentives)",
+            ),
+            anchor_row=19,
+            anchor_col=20,
+            width=560,
+            height=340,
+        )
+    )
+
+    # Shifts & Weeks charts (cols W+, index >= 22 so cols A-U stay clear)
+    requests.extend(
+        _upsert_chart_requests(
+            shift_charts,
+            sheet_id=shifts_id,
+            title="Shift $/mi (Excl. Incentives) by Date",
+            spec=_chart_spec(
+                title="Shift $/mi (Excl. Incentives) by Date",
+                chart_type="COLUMN",
+                domain_range=_grid_range(shifts_id, shifts_header_idx, shifts_end_row, 0, 1),
+                series_defs=[{"range": _grid_range(shifts_id, shifts_header_idx, shifts_end_row, 15, 16), "color": blue}],
+                bottom_title="Shift Date",
+                left_title="$/mi (Excl. Incentives)",
+            ),
+            anchor_row=1,
+            anchor_col=22,
+        )
+    )
+    requests.extend(
+        _upsert_chart_requests(
+            shift_charts,
+            sheet_id=shifts_id,
+            title="Weekly $/mi (Excl. Incentives) & Tax Miles",
+            spec=_chart_spec(
+                title="Weekly $/mi (Excl. Incentives) & Tax Miles",
+                chart_type="COMBO",
+                domain_range=_grid_range(shifts_id, 1, weeks_end_row, 0, 1),
+                series_defs=[
+                    {"range": _grid_range(shifts_id, 1, weeks_end_row, 18, 19), "color": emerald, "type": "COLUMN", "axis": "LEFT_AXIS"},
+                    {"range": _grid_range(shifts_id, 1, weeks_end_row, 8, 9), "color": amber, "type": "LINE", "axis": "RIGHT_AXIS"},
+                ],
+                bottom_title="Week Start",
+                left_title="$/mi (Excl. Incentives)",
+                right_title="Tax Miles",
+            ),
+            anchor_row=1,
+            anchor_col=28,
+        )
+    )
+    requests.extend(
+        _upsert_chart_requests(
+            shift_charts,
+            sheet_id=shifts_id,
+            title="Shift Base ($) & Tips ($) by Day of Week",
+            spec=_chart_spec(
+                title="Shift Base ($) & Tips ($) by Day of Week",
+                chart_type="COLUMN",
+                domain_range=_grid_range(shifts_id, dow_shifts_header_idx, dow_shifts_end_row, 0, 1),
+                series_defs=[
+                    {"range": _grid_range(shifts_id, dow_shifts_header_idx, dow_shifts_end_row, 6, 7), "color": blue},
+                    {"range": _grid_range(shifts_id, dow_shifts_header_idx, dow_shifts_end_row, 7, 8), "color": emerald},
+                ],
+                bottom_title="Day of Week",
+                left_title="Dollars ($)",
+            ),
+            anchor_row=18,
+            anchor_col=22,
+        )
+    )
+    requests.extend(
+        _upsert_chart_requests(
+            shift_charts,
+            sheet_id=shifts_id,
+            title="Shift Cash-Flow Net $/hr & Hours by Day of Week",
+            spec=_chart_spec(
+                title="Shift Cash-Flow Net $/hr & Hours by Day of Week",
+                chart_type="COMBO",
+                domain_range=_grid_range(shifts_id, dow_shifts_header_idx, dow_shifts_end_row, 0, 1),
+                series_defs=[
+                    {"range": _grid_range(shifts_id, dow_shifts_header_idx, dow_shifts_end_row, 15, 16), "color": emerald, "type": "COLUMN", "axis": "LEFT_AXIS"},
+                    {"range": _grid_range(shifts_id, dow_shifts_header_idx, dow_shifts_end_row, 2, 3), "color": amber, "type": "LINE", "axis": "RIGHT_AXIS"},
+                ],
+                bottom_title="Day of Week",
+                left_title="Net $/hr",
+                right_title="Hours",
+            ),
+            anchor_row=18,
+            anchor_col=28,
+        )
+    )
+    requests.extend(
+        _upsert_chart_requests(
+            shift_charts,
+            sheet_id=shifts_id,
+            title="Shift Miles vs. $/mi (Excl. Incentives)",
+            spec=_chart_spec(
+                title="Shift Miles vs. $/mi (Excl. Incentives)",
+                chart_type="SCATTER",
+                domain_range=_grid_range(shifts_id, shifts_header_idx, shifts_end_row, 14, 15),
+                series_defs=[{"range": _grid_range(shifts_id, shifts_header_idx, shifts_end_row, 15, 16), "color": violet}],
+                bottom_title="Shift Total Miles",
+                left_title="$/mi (Excl. Incentives)",
+            ),
+            anchor_row=35,
+            anchor_col=22,
+        )
+    )
+    requests.extend(
+        _upsert_chart_requests(
+            shift_charts,
+            sheet_id=shifts_id,
+            title="Shift Duration (hrs) vs. Net $/hr",
+            spec=_chart_spec(
+                title="Shift Duration (hrs) vs. Net $/hr",
+                chart_type="SCATTER",
+                domain_range=_grid_range(shifts_id, shifts_header_idx, shifts_end_row, 3, 4),
+                series_defs=[{"range": _grid_range(shifts_id, shifts_header_idx, shifts_end_row, 11, 12), "color": amber}],
+                bottom_title="Shift Duration (hours)",
+                left_title="Cash-Flow Net $/hr",
+            ),
+            anchor_row=35,
+            anchor_col=28,
+        )
+    )
+    return requests
 
 
 class DeliveryAnalyticsSheetsSyncAdapter(Protocol):
@@ -1415,6 +2576,18 @@ class GoogleSheetsDeliveryAnalyticsSync:
             ws = self._replace_tab(sh, title, tab_rows)
             tab_ids[title] = int(ws.id)
 
+        if hasattr(sh, "fetch_sheet_metadata") and hasattr(sh, "batch_update"):
+            meta = sh.fetch_sheet_metadata()
+            reqs = build_analytics_formatting_and_chart_requests(
+                meta,
+                dashboard_rows=dashboard_rows,
+                tip_metrics_rows=tip_metrics_rows,
+                delivery_orders_rows=delivery_orders_rows,
+                shifts_and_weeks_rows=shifts_and_weeks_rows,
+            )
+            if reqs:
+                sh.batch_update({"requests": reqs})
+
         return {
             "synced": True,
             "spreadsheet_url": f"https://docs.google.com/spreadsheets/d/{self._spreadsheet_id}/edit#gid={tab_ids['Dashboard']}",
@@ -1442,6 +2615,7 @@ def sync_delivery_analytics_workbook(
     )
     from mazda_fuel_advisor.earnings_pipeline import build_earnings_summary
     from mazda_fuel_advisor.order_tagging import (
+        build_order_mileage_lookup,
         list_delivery_orders,
         query_order_tip_analytics,
     )
@@ -1449,16 +2623,50 @@ def sync_delivery_analytics_workbook(
     now_utc = ensure_utc(as_of) if as_of is not None else datetime.now(timezone.utc)
     tz_name = config.vehicle.timezone
 
-    orders_payload = list_delivery_orders(store=store, config=config, limit=5000)
+    order_miles = build_order_mileage_lookup(store=store, config=config)
+    orders_payload = list_delivery_orders(
+        store=store,
+        config=config,
+        limit=5000,
+        order_miles_by_event_at=order_miles,
+    )
     dropoff_analytics = query_order_tip_analytics(
-        store=store, config=config, area_lens="dropoff", min_orders=1
+        store=store,
+        config=config,
+        area_lens="dropoff",
+        min_orders=1,
+        order_miles_by_event_at=order_miles,
     )
     pickup_analytics = query_order_tip_analytics(
-        store=store, config=config, area_lens="pickup", min_orders=1
+        store=store,
+        config=config,
+        area_lens="pickup",
+        min_orders=1,
+        order_miles_by_event_at=order_miles,
+    )
+    dow_block_analytics = query_order_tip_analytics(
+        store=store,
+        config=config,
+        area_lens="dropoff",
+        group_by=("day_of_week", "time_of_day_block"),
+        min_orders=1,
+        order_miles_by_event_at=order_miles,
     )
     earnings_summary = build_earnings_summary(
         store=store, config=config, weeks=52, include_shifts=True, as_of=now_utc
     )
+    shifts_and_weeks_rows = build_shifts_and_weeks_rows(earnings_summary, tz_name=tz_name)
+    dow_shifts_title_idx = next(
+        (i for i, r in enumerate(shifts_and_weeks_rows) if r and r[0] == "Live Rollup: Shifts by Day of Week"),
+        5,
+    )
+    shifts_header_idx = next(
+        (i for i, r in enumerate(shifts_and_weeks_rows) if r and r[0] == "Shift Date"),
+        17,
+    )
+    weeks_end_row = max(3, dow_shifts_title_idx - 1)
+    dow_shifts_start_row = dow_shifts_title_idx + 3
+    shifts_start_row = shifts_header_idx + 2
     idle_analysis = compute_idle_vs_start_analysis(
         store=store, config=config, days=days, as_of=now_utc
     )
@@ -1483,14 +2691,21 @@ def sync_delivery_analytics_workbook(
     ]
 
     res = adapter.sync_workbook(
-        dashboard_rows=build_analytics_dashboard_rows(overview=overview, tz_name=tz_name),
+        dashboard_rows=build_analytics_dashboard_rows(
+            overview=overview,
+            tz_name=tz_name,
+            weeks_end_row=weeks_end_row,
+            shifts_start_row=shifts_start_row,
+            dow_shifts_start_row=dow_shifts_start_row,
+        ),
         tip_metrics_rows=build_tip_metrics_rows(
             dropoff_analytics=dropoff_analytics,
             pickup_analytics=pickup_analytics,
             tz_name=tz_name,
+            dow_block_analytics=dow_block_analytics,
         ),
         delivery_orders_rows=build_delivery_orders_rows(orders_payload, tz_name=tz_name),
-        shifts_and_weeks_rows=build_shifts_and_weeks_rows(earnings_summary, tz_name=tz_name),
+        shifts_and_weeks_rows=shifts_and_weeks_rows,
         idle_vs_start_rows=build_idle_vs_start_rows(idle_analysis, tz_name=tz_name),
         car_efficiency_rows=build_car_efficiency_rows(efficiency, overview, tz_name=tz_name),
         vehicle_health_rows=build_vehicle_health_rows(health, trips_rep, tz_name=tz_name),

@@ -250,6 +250,10 @@ class ShiftSummary(BaseModel):
     delivery_count: int
     dispatch_count: int
     gross_earnings_usd: float
+    base_fare_usd: float = 0.0
+    tip_usd: float = 0.0
+    order_earnings_usd: float = 0.0
+    incentives_usd: float = 0.0
     oip_insurance_usd: float
     active_delivery_miles: float | None = None
     in_shift_deadhead_miles: float | None = None
@@ -257,6 +261,7 @@ class ShiftSummary(BaseModel):
     delivery_miles_core: float | None = None
     tax_deductible_miles: float | None = None
     oip_estimated_miles: float | None = None
+    earnings_per_mile_usd: float | None = None
     net_fuel_cost_usd: float | None = None
     cash_flow_net_usd: float
     cash_flow_net_per_hr: float
@@ -282,6 +287,8 @@ class WeeklyEarningsReport(BaseModel):
     gross_earnings_usd: float
     base_fare_usd: float
     tip_usd: float
+    promo_other_earnings_usd: float = 0.0
+    order_earnings_usd: float = 0.0
     oip_insurance_usd: float
     ending_balance_usd: float
     has_telemetry: bool
@@ -292,6 +299,7 @@ class WeeklyEarningsReport(BaseModel):
     personal_miles: float | None = None
     tax_deductible_miles: float | None = None
     oip_estimated_miles: float | None = None
+    earnings_per_mile_usd: float | None = None
     net_fuel_cost_usd: float | None = None
     cash_flow_net_usd: float
     cash_flow_net_per_hr: float
@@ -669,3 +677,39 @@ class OrderTagEnrichmentResult(BaseModel):
     geocode_cache_hits: int
     geocode_fetched: int
     geocode_failed: int
+
+
+class OfferCapture(BaseModel):
+    """Passively captured Uber Driver offer UI snapshot or notification extras."""
+
+    timestamp: datetime
+    source: str  # accessibility_node | notification_extras | manual_test
+    package_name: str
+    display_id: int = 0
+    raw_text_nodes: list[str] = Field(default_factory=list)
+    raw_node_ids: list[str] = Field(default_factory=list)
+    extras_json: str | None = None
+    parsed_payout_usd: float | None = None
+    parsed_offer_miles: float | None = None
+    parsed_est_minutes: int | None = None
+    parsed_dropoff_hint: str | None = None
+    device_lat: float | None = None
+    device_lon: float | None = None
+
+    @field_validator("timestamp")
+    @classmethod
+    def _normalize_capture_dt(cls, value: datetime) -> datetime:
+        return ensure_utc(value)
+
+
+class OfferEvaluation(BaseModel):
+    """Evaluated offer $/mi including estimated return deadhead to the staging hub."""
+
+    payout_usd: float
+    offer_miles: float
+    return_deadhead_miles: float
+    total_miles: float
+    card_usd_per_mile: float
+    effective_usd_per_mile: float
+    verdict: str  # SKIP | BORDERLINE | TAKE
+    banner_text: str

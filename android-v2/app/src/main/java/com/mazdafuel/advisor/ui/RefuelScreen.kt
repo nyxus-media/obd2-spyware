@@ -16,8 +16,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
@@ -33,33 +38,24 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.mazdafuel.advisor.core.RefuelComparisonDto
-import com.mazdafuel.advisor.core.RefuelEntryRequestDto
-import com.mazdafuel.advisor.core.RefuelFormValidator
+import com.mazdafuel.advisor.core.RefuelDraft
 
-private val PRESET_CARDS = listOf("Citi Costco", "AmEx", "Discover", "Other")
-
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun RefuelScreen(
     state: MainUiState,
-    onSubmitRefuel: (RefuelEntryRequestDto, onCleared: () -> Unit) -> Unit,
+    onUpdateDraft: ((RefuelDraft) -> RefuelDraft) -> Unit,
+    onSubmitRefuel: () -> Unit,
     onRefreshSummary: () -> Unit,
 ) {
-    var selectedCardChip by remember { mutableStateOf("Citi Costco") }
-    var customCard by remember { mutableStateOf("") }
-    var tripMiles by remember { mutableStateOf("") }
-    var displayedMpg by remember { mutableStateOf("") }
-    var pricePerGal by remember { mutableStateOf("") }
-    var gallons by remember { mutableStateOf("") }
-    var station by remember { mutableStateOf("Costco Gas") }
-    var isFullTank by remember { mutableStateOf(true) }
-    var validationError by remember { mutableStateOf<String?>(null) }
+    val draft = state.refuelDraft
+    var stationMenuExpanded by remember { mutableStateOf(false) }
 
     val summary = state.refuelSummary
     val openTank = summary?.openTank
-    val totalPreview = remember(pricePerGal, gallons) {
-        val p = pricePerGal.toDoubleOrNull()
-        val g = gallons.toDoubleOrNull()
+    val totalPreview = remember(draft.pricePerGal, draft.gallons) {
+        val p = draft.pricePerGal.toDoubleOrNull()
+        val g = draft.gallons.toDoubleOrNull()
         if (p != null && g != null && p > 0 && g > 0) p * g else null
     }
 
@@ -125,25 +121,18 @@ fun RefuelScreen(
 
                 Text("Card Used", style = MaterialTheme.typography.labelMedium)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PRESET_CARDS.forEach { card ->
+                    RefuelDraft.PRESET_CARDS.forEach { card ->
                         FilterChip(
-                            selected = selectedCardChip == card,
-                            onClick = {
-                                selectedCardChip = card
-                                if (card == "Citi Costco" && (station.isBlank() || station == "Shell")) {
-                                    station = "Costco Gas"
-                                } else if (card != "Citi Costco" && station == "Costco Gas") {
-                                    station = ""
-                                }
-                            },
+                            selected = draft.selectedCardChip == card,
+                            onClick = { onUpdateDraft { it.copy(selectedCardChip = card) } },
                             label = { Text(card) },
                         )
                     }
                 }
-                if (selectedCardChip == "Other") {
+                if (draft.selectedCardChip == RefuelDraft.OTHER_OPTION) {
                     OutlinedTextField(
-                        value = customCard,
-                        onValueChange = { customCard = it },
+                        value = draft.customCard,
+                        onValueChange = { value -> onUpdateDraft { it.copy(customCard = value) } },
                         label = { Text("Custom Card Name") },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
@@ -156,11 +145,8 @@ fun RefuelScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     OutlinedTextField(
-                        value = tripMiles,
-                        onValueChange = {
-                            tripMiles = it
-                            validationError = null
-                        },
+                        value = draft.tripMiles,
+                        onValueChange = { value -> onUpdateDraft { it.copy(tripMiles = value) } },
                         label = { Text("Trip Miles (Odometer?)") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         modifier = Modifier.weight(1f),
@@ -169,8 +155,8 @@ fun RefuelScreen(
                     if (openTank != null && openTank.obdMiles > 0.0) {
                         OutlinedButton(
                             onClick = {
-                                tripMiles = "%.1f".format(openTank.obdMiles)
-                                validationError = null
+                                val formatted = "%.1f".format(openTank.obdMiles)
+                                onUpdateDraft { it.copy(tripMiles = formatted) }
                             },
                         ) {
                             Text("Use OBD2")
@@ -183,22 +169,16 @@ fun RefuelScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     OutlinedTextField(
-                        value = displayedMpg,
-                        onValueChange = {
-                            displayedMpg = it
-                            validationError = null
-                        },
+                        value = draft.displayedMpg,
+                        onValueChange = { value -> onUpdateDraft { it.copy(displayedMpg = value) } },
                         label = { Text("Dash MPG") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         modifier = Modifier.weight(1f),
                         singleLine = true,
                     )
                     OutlinedTextField(
-                        value = pricePerGal,
-                        onValueChange = {
-                            pricePerGal = it
-                            validationError = null
-                        },
+                        value = draft.pricePerGal,
+                        onValueChange = { value -> onUpdateDraft { it.copy(pricePerGal = value) } },
                         label = { Text("Gas $/gal") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         modifier = Modifier.weight(1f),
@@ -212,21 +192,54 @@ fun RefuelScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     OutlinedTextField(
-                        value = gallons,
-                        onValueChange = {
-                            gallons = it
-                            validationError = null
-                        },
+                        value = draft.gallons,
+                        onValueChange = { value -> onUpdateDraft { it.copy(gallons = value) } },
                         label = { Text("Gallons") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         modifier = Modifier.weight(1f),
                         singleLine = true,
                     )
-                    OutlinedTextField(
-                        value = station,
-                        onValueChange = { station = it },
-                        label = { Text("Station (optional)") },
+                    ExposedDropdownMenuBox(
+                        expanded = stationMenuExpanded,
+                        onExpandedChange = { stationMenuExpanded = !stationMenuExpanded },
                         modifier = Modifier.weight(1f),
+                    ) {
+                        OutlinedTextField(
+                            value = draft.selectedStation,
+                            onValueChange = {},
+                            readOnly = true,
+                            label = { Text("Station") },
+                            trailingIcon = {
+                                ExposedDropdownMenuDefaults.TrailingIcon(expanded = stationMenuExpanded)
+                            },
+                            modifier = Modifier
+                                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                                .fillMaxWidth(),
+                            singleLine = true,
+                        )
+                        ExposedDropdownMenu(
+                            expanded = stationMenuExpanded,
+                            onDismissRequest = { stationMenuExpanded = false },
+                        ) {
+                            RefuelDraft.PRESET_STATIONS.forEach { option ->
+                                DropdownMenuItem(
+                                    text = { Text(option) },
+                                    onClick = {
+                                        stationMenuExpanded = false
+                                        onUpdateDraft { it.copy(selectedStation = option) }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (draft.selectedStation == RefuelDraft.OTHER_OPTION) {
+                    OutlinedTextField(
+                        value = draft.customStation,
+                        onValueChange = { value -> onUpdateDraft { it.copy(customStation = value) } },
+                        label = { Text("Custom Station Name") },
+                        modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
                     )
                 }
@@ -239,12 +252,15 @@ fun RefuelScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Full Tank (shutoff)", style = MaterialTheme.typography.bodyMedium)
                         Text(
-                            if (isFullTank) "Closes MAF calibration window"
+                            if (draft.isFullTank) "Closes MAF calibration window"
                             else "Partial refuel (carries forward)",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
-                    Switch(checked = isFullTank, onCheckedChange = { isFullTank = it })
+                    Switch(
+                        checked = draft.isFullTank,
+                        onCheckedChange = { checked -> onUpdateDraft { it.copy(isFullTank = checked) } },
+                    )
                 }
 
                 if (totalPreview != null) {
@@ -255,38 +271,16 @@ fun RefuelScreen(
                     )
                 }
 
-                if (validationError != null) {
+                if (state.refuelValidationError != null) {
                     Text(
-                        validationError!!,
+                        state.refuelValidationError,
                         color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
 
                 Button(
-                    onClick = {
-                        val cardValue = if (selectedCardChip == "Other") customCard else selectedCardChip
-                        val res = RefuelFormValidator.validate(
-                            tripMilesRaw = tripMiles,
-                            displayedMpgRaw = displayedMpg,
-                            pricePerGalRaw = pricePerGal,
-                            gallonsRaw = gallons,
-                            cardUsedRaw = cardValue,
-                            stationRaw = station,
-                            isFullTank = isFullTank,
-                        )
-                        if (!res.isValid) {
-                            validationError = res.errorMessage
-                        } else {
-                            validationError = null
-                            onSubmitRefuel(res.request!!) {
-                                tripMiles = ""
-                                displayedMpg = ""
-                                pricePerGal = ""
-                                gallons = ""
-                            }
-                        }
-                    },
+                    onClick = onSubmitRefuel,
                     enabled = !state.isSubmittingRefuel,
                     modifier = Modifier.fillMaxWidth(),
                 ) {

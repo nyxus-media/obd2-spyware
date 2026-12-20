@@ -11,12 +11,15 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import com.mazdafuel.advisor.core.CompanionSampleDto
 import com.mazdafuel.advisor.core.NotificationEventDto
+import com.mazdafuel.advisor.core.OfferCaptureDto
 import com.mazdafuel.advisor.core.PendingSyncStore
 import com.mazdafuel.advisor.core.RefuelEntryRequestDto
 import com.mazdafuel.advisor.core.TelemetryReadingDto
 import com.mazdafuel.advisor.core.TripCategory
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 @Entity(tableName = "pending_samples")
 data class PendingSampleEntity(
@@ -88,6 +91,24 @@ data class PendingRefuelEntity(
     val cardUsed: String?,
     val station: String?,
     val isFullTank: Boolean,
+)
+
+@Entity(tableName = "pending_offer_captures")
+data class PendingOfferCaptureEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val timestamp: String,
+    val source: String,
+    val packageName: String,
+    val displayId: Int,
+    val rawTextNodesJson: String,
+    val rawNodeIdsJson: String,
+    val extrasJson: String?,
+    val parsedPayoutUsd: Double?,
+    val parsedOfferMiles: Double?,
+    val parsedEstMinutes: Int?,
+    val parsedDropoffHint: String?,
+    val deviceLat: Double?,
+    val deviceLon: Double?,
 )
 
 @Dao
@@ -162,14 +183,33 @@ interface PendingRefuelDao {
     fun observeCount(): Flow<Int>
 }
 
+@Dao
+interface PendingOfferCaptureDao {
+    @Insert
+    suspend fun insert(entity: PendingOfferCaptureEntity): Long
+
+    @Query("SELECT * FROM pending_offer_captures ORDER BY id ASC LIMIT :limit")
+    suspend fun listOldest(limit: Int): List<PendingOfferCaptureEntity>
+
+    @Query("DELETE FROM pending_offer_captures WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<Long>)
+
+    @Query("SELECT COUNT(*) FROM pending_offer_captures")
+    suspend fun count(): Int
+
+    @Query("SELECT COUNT(*) FROM pending_offer_captures")
+    fun observeCount(): Flow<Int>
+}
+
 @Database(
     entities = [
         PendingSampleEntity::class,
         PendingNotificationEntity::class,
         PendingTelemetryEntity::class,
         PendingRefuelEntity::class,
+        PendingOfferCaptureEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -177,6 +217,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun notificationDao(): PendingNotificationDao
     abstract fun telemetryDao(): PendingTelemetryDao
     abstract fun refuelDao(): PendingRefuelDao
+    abstract fun offerCaptureDao(): PendingOfferCaptureDao
 
     companion object {
         @Volatile
@@ -194,6 +235,8 @@ abstract class AppDatabase : RoomDatabase() {
 }
 
 class RoomPendingSyncStore(private val db: AppDatabase) : PendingSyncStore {
+    private val json = Json { ignoreUnknownKeys = true }
+
     suspend fun enqueueSample(sample: CompanionSampleDto) {
         db.sampleDao().insert(
             PendingSampleEntity(
@@ -274,6 +317,26 @@ class RoomPendingSyncStore(private val db: AppDatabase) : PendingSyncStore {
         )
     }
 
+    suspend fun enqueueOfferCapture(cap: OfferCaptureDto) {
+        db.offerCaptureDao().insert(
+            PendingOfferCaptureEntity(
+                timestamp = cap.timestamp,
+                source = cap.source,
+                packageName = cap.packageName,
+                displayId = cap.displayId,
+                rawTextNodesJson = json.encodeToString(cap.rawTextNodes),
+                rawNodeIdsJson = json.encodeToString(cap.rawNodeIds),
+                extrasJson = cap.extrasJson,
+                parsedPayoutUsd = cap.parsedPayoutUsd,
+                parsedOfferMiles = cap.parsedOfferMiles,
+                parsedEstMinutes = cap.parsedEstMinutes,
+                parsedDropoffHint = cap.parsedDropoffHint,
+                deviceLat = cap.deviceLat,
+                deviceLon = cap.deviceLon,
+            )
+        )
+    }
+
     override suspend fun getPendingSamples(limit: Int): List<Pair<Long, CompanionSampleDto>> =
         db.sampleDao().listOldest(limit).map { row ->
             val cat = runCatching { TripCategory.valueOf(row.tripCategory) }
@@ -303,6 +366,29 @@ class RoomPendingSyncStore(private val db: AppDatabase) : PendingSyncStore {
                 eventKind = row.eventKind,
                 title = row.title,
                 summary = row.summary,
+            )
+        }
+
+    override suspend fun getPendingOfferCaptures(limit: Int): List<Pair<Long, OfferCaptureDto>> =
+        db.offerCaptureDao().listOldest(limit).map { row ->
+            val nodes = runCatching { json.decodeFromString<List<String>>(row.rawTextNodesJson) }
+                .getOrDefault(emptyList())
+            val ids = runCatching { json.decodeFromString<List<String>>(row.rawNodeIdsJson) }
+                .getOrDefault(emptyList())
+            row.id to OfferCaptureDto(
+                timestamp = row.timestamp,
+                source = row.source,
+                packageName = row.packageName,
+                displayId = row.displayId,
+                rawTextNodes = nodes,
+                rawNodeIds = ids,
+                extrasJson = row.extrasJson,
+                parsedPayoutUsd = row.parsedPayoutUsd,
+                parsedOfferMiles = row.parsedOfferMiles,
+                parsedEstMinutes = row.parsedEstMinutes,
+                parsedDropoffHint = row.parsedDropoffHint,
+                deviceLat = row.deviceLat,
+                deviceLon = row.deviceLon,
             )
         }
 
@@ -368,8 +454,16 @@ class RoomPendingSyncStore(private val db: AppDatabase) : PendingSyncStore {
         if (ids.isNotEmpty()) db.refuelDao().deleteByIds(ids)
     }
 
+    override suspend fun deleteOfferCapturesByIds(ids: List<Long>) {
+        if (ids.isNotEmpty()) db.offerCaptureDao().deleteByIds(ids)
+    }
+
     override suspend fun countPending(): Int =
-        db.sampleDao().count() + db.notificationDao().count() + db.telemetryDao().count() + db.refuelDao().count()
+        db.sampleDao().count() +
+            db.notificationDao().count() +
+            db.telemetryDao().count() +
+            db.refuelDao().count() +
+            db.offerCaptureDao().count()
 
     fun observePendingCount(): Flow<Int> =
         combine(
@@ -377,5 +471,6 @@ class RoomPendingSyncStore(private val db: AppDatabase) : PendingSyncStore {
             db.notificationDao().observeCount(),
             db.telemetryDao().observeCount(),
             db.refuelDao().observeCount(),
-        ) { s, n, t, r -> s + n + t + r }
+            db.offerCaptureDao().observeCount(),
+        ) { s, n, t, r, o -> s + n + t + r + o }
 }

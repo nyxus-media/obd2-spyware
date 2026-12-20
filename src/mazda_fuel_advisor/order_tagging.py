@@ -8,7 +8,7 @@ import re
 import statistics
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, Protocol, Sequence
+from typing import Any, Awaitable, Callable, Mapping, Protocol, Sequence
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -501,6 +501,7 @@ def _order_matches_filters(
     time_of_day_block: str | None,
     area: str | None,
     day_type: str | None,
+    day_of_week: str | None,
     start_date: str | None,
     end_date: str | None,
     include_unassigned: bool,
@@ -520,12 +521,57 @@ def _order_matches_filters(
             return False
         if dt_norm == "weekday" and is_weekend:
             return False
+    if day_of_week and local_dt.strftime("%a").lower() != day_of_week.strip()[:3].lower():
+        return False
     local_date = local_dt.date().isoformat()
     if start_date and local_date < start_date:
         return False
     if end_date and local_date > end_date:
         return False
     return True
+
+
+def build_order_mileage_lookup(
+    store: FuelAdvisorStore,
+    config: AppConfig,
+) -> dict[datetime, float]:
+    """Compute non-overlapping GPS miles per tagged DeliveryOrder across all imported statements."""
+    from mazda_fuel_advisor.earnings_analytics import compute_order_mileage_map
+
+    statements = store.list_weekly_statements(limit=52)
+    if not statements:
+        return {}
+    refuels = store.get_refuels_between()
+    odo_refuels = sorted(
+        (r for r in refuels if r.odometer is not None),
+        key=lambda r: r.timestamp,
+    )
+    win_start = min(s.period_start_utc for s in statements) - timedelta(hours=2)
+    win_end = max(s.period_end_utc for s in statements) + timedelta(hours=2)
+    prev_odo = max(
+        (r.timestamp for r in odo_refuels if r.timestamp <= win_start),
+        default=None,
+    )
+    next_odo = min(
+        (r.timestamp for r in odo_refuels if r.timestamp >= win_end),
+        default=None,
+    )
+    if prev_odo is not None:
+        win_start = min(win_start, prev_odo)
+    if next_odo is not None:
+        win_end = max(win_end, next_odo)
+
+    telemetry = store.get_telemetry_between(win_start, win_end, include_stale=False)
+    companion_samples = store.get_companion_samples_between(win_start, win_end)
+    valid_events = {r.order_event_at for r in store.list_order_tags()}
+    return compute_order_mileage_map(
+        statements=statements,
+        telemetry=telemetry,
+        companion_samples=companion_samples,
+        refuels=refuels,
+        config=config,
+        valid_order_events=valid_events or None,
+    )
 
 
 def query_order_tip_analytics(
@@ -538,17 +584,19 @@ def query_order_tip_analytics(
     time_of_day_block: str | None = None,
     area: str | None = None,
     day_type: str | None = None,
+    day_of_week: str | None = None,
     start_date: str | None = None,
     end_date: str | None = None,
     min_orders: int = 1,
     include_unassigned: bool = True,
+    order_miles_by_event_at: Mapping[datetime, float] | None = None,
 ) -> dict[str, Any]:
     """Aggregate order tip and payout metrics by Delivery Area, Time-of-Day Block, and Season."""
     lens = area_lens.strip().lower()
     if lens not in {"dropoff", "pickup"}:
         raise ValueError(f"Unsupported area_lens: {area_lens!r}. Expected 'dropoff' or 'pickup'.")
 
-    valid_dims = {"area", "time_of_day_block", "season"}
+    valid_dims = {"area", "time_of_day_block", "season", "day_of_week"}
     dims = [d.strip() for d in group_by if d.strip()]
     for d in dims:
         if d not in valid_dims:
@@ -584,6 +632,7 @@ def query_order_tip_analytics(
             time_of_day_block=time_of_day_block,
             area=area,
             day_type=day_type,
+            day_of_week=day_of_week,
             start_date=start_date,
             end_date=end_date,
             include_unassigned=include_unassigned,
@@ -595,6 +644,7 @@ def query_order_tip_analytics(
             "area": resolved_area,
             "time_of_day_block": block,
             "season": season_val,
+            "day_of_week": local_dt.strftime("%a"),
         }
         key = tuple(dim_values[d] for d in dims)
         grouped.setdefault(key, []).append(rec)
@@ -611,6 +661,15 @@ def query_order_tip_analytics(
         total_fare = sum(fares)
         total_payout = total_tip + total_fare
 
+        miles_map = order_miles_by_event_at or {}
+        covered_items = [
+            (r, float(miles_map[r.order_event_at]))
+            for r in items
+            if (miles_map.get(r.order_event_at) or 0.0) > 0.0
+        ]
+        total_miles = sum(m for _, m in covered_items)
+        covered_payout = sum(r.base_fare_usd + r.tip_usd for r, _ in covered_items)
+
         row: dict[str, Any] = {d: val for d, val in zip(dims, key)}
         row.update(
             {
@@ -621,12 +680,21 @@ def query_order_tip_analytics(
                 "median_tip_usd": round(statistics.median(tips), 2),
                 "p75_tip_usd": round(_percentile(tips, 0.75), 2),
                 "total_tip_usd": round(total_tip, 2),
+                "total_base_fare_usd": round(total_fare, 2),
+                "total_payout_usd": round(total_payout, 2),
                 "avg_base_fare_usd": round(total_fare / order_count, 2),
                 "avg_total_payout_usd": round(total_payout / order_count, 2),
                 "tip_share_pct": (
                     round((total_tip / total_payout) * 100.0, 2)
                     if total_payout > 0.0
                     else 0.0
+                ),
+                "gps_order_count": len(covered_items),
+                "total_miles": round(total_miles, 2) if total_miles > 0.0 else None,
+                "earnings_per_mile_usd": (
+                    round(covered_payout / total_miles, 2)
+                    if total_miles > 0.0
+                    else None
                 ),
             }
         )
@@ -652,6 +720,7 @@ def list_delivery_orders(
     season: str | None = None,
     time_of_day_block: str | None = None,
     area: str | None = None,
+    order_miles_by_event_at: Mapping[datetime, float] | None = None,
 ) -> dict[str, Any]:
     """List tagged Delivery Orders with resolved pickup/dropoff areas, time block, and season."""
     records = store.list_order_tags()
@@ -681,6 +750,8 @@ def list_delivery_orders(
             dropoff_area.lower(),
         }:
             continue
+        miles_val = (order_miles_by_event_at or {}).get(rec.order_event_at)
+        payout = rec.base_fare_usd + rec.tip_usd
         rows.append(
             {
                 "order_event_at": rec.order_event_at.isoformat(),
@@ -689,6 +760,12 @@ def list_delivery_orders(
                 "season": season_val,
                 "base_fare_usd": rec.base_fare_usd,
                 "tip_usd": rec.tip_usd,
+                "miles": round(float(miles_val), 2) if (miles_val and miles_val > 0.0) else None,
+                "earnings_per_mile_usd": (
+                    round(payout / float(miles_val), 2)
+                    if (miles_val and miles_val > 0.0)
+                    else None
+                ),
                 "is_stacked": rec.is_stacked,
                 "pickup_area": pickup_area,
                 "pickup_raw_area": rec.pickup_raw_area,

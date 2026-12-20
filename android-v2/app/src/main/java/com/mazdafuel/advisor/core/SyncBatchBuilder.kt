@@ -14,9 +14,14 @@ object SyncBatchBuilder {
     fun encodeGzip(
         samples: List<CompanionSampleDto>,
         notifications: List<NotificationEventDto>,
+        offerCaptures: List<OfferCaptureDto> = emptyList(),
     ): ByteArray {
         val raw = json.encodeToString(
-            CompanionBatchPayload(samples = samples, notifications = notifications)
+            CompanionBatchPayload(
+                samples = samples,
+                notifications = notifications,
+                offerCaptures = offerCaptures,
+            )
         )
         return gzipString(raw)
     }

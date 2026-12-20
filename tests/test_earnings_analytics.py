@@ -10,9 +10,11 @@ import pytest
 from mazda_fuel_advisor.config import load_app_config
 from mazda_fuel_advisor.earnings_analytics import (
     compute_dynamic_hourly_time_value,
+    compute_order_mileage_map,
     compute_weekly_earnings_report,
 )
 from mazda_fuel_advisor.models import (
+    CompanionSample,
     EarningsTransaction,
     ManualShiftMileage,
     ParsedWeeklyStatement,
@@ -198,11 +200,71 @@ def test_four_bucket_gps_attribution_and_bookend_tax_toggle() -> None:
     )
 
 
+def test_implausible_low_gps_miles_for_deliveries_falls_back_to_none() -> None:
+    """A shift with >=5 deliveries and <1 GPS mile total falls back to mileage_source='none'."""
+    cfg = load_app_config("config.example.yaml")
+    txs = [
+        _tx(18, i * 10, 18, i * 10 + 5, "delivery", 10.0, day=6, idx=i * 2)
+        for i in range(5)
+    ] + [
+        _tx(18, i * 10, 18, i * 10 + 6, "oip_insurance", -0.20, day=6, idx=i * 2 + 1)
+        for i in range(5)
+    ]
+    stmt = _base_statement(txs, gross=50.0, base=50.0, tip=0.0, oip=1.0)
+
+    def _ny(d: int, h: int, m: int) -> datetime:
+        return datetime(2026, 12, d, h, m, tzinfo=_NY).astimezone(timezone.utc)
+
+    # 0.01 deg lat = ~0.69 mi (< 1 mi total for 5 deliveries)
+    telemetry = [
+        _gps(_ny(6, 18, 0), 39.00, -89.50),
+        _gps(_ny(6, 18, 5), 39.01, -89.50),
+    ]
+    report = compute_weekly_earnings_report(stmt, telemetry=telemetry, refuels=[], config=cfg)
+
+    assert len(report.shifts) == 1
+    assert report.shifts[0].mileage_source == "none"
+    assert report.shifts[0].earnings_per_mile_usd is None
+    assert report.shifts[0].oip_estimated_miles is not None
+
+
+def test_tank_scaling_ignores_bad_mpg_and_partial_obd2_coverage() -> None:
+    """Out-of-range tank MPG (>60) and partial OBD2 (<80% coverage) must not inflate GPS miles."""
+    cfg = load_app_config("config.example.yaml")
+    txs = [_tx(18, 0, 19, 0, "delivery", 50.0, day=6, idx=0)]
+    stmt = _base_statement(txs, gross=50.0, base=50.0, tip=0.0, oip=0.0)
+
+    def _ny(d: int, h: int, m: int) -> datetime:
+        return datetime(2026, 12, d, h, m, tzinfo=_NY).astimezone(timezone.utc)
+
+    # Case 1: Bad tank MPG (39608 odo miles on 7.687 gal = 5152 MPG) must be ignored.
+    bad_mpg_refuels = [
+        RefuelEvent(timestamp=_ny(5, 10, 0), gallons=9.0, price_per_gal=3.00, station="Costco Gas", odometer=38327.4),
+        RefuelEvent(timestamp=_ny(7, 0, 30), gallons=7.687, price_per_gal=3.00, station="Costco Gas", odometer=77935.4),
+    ]
+    # Case 2: Valid MPG (300 odo mi / 10 gal = 30 MPG) but partial OBD2 (<80% coverage: ~27.6 mi GPS vs 300 odo mi).
+    partial_refuels = [
+        RefuelEvent(timestamp=_ny(5, 10, 0), gallons=10.0, price_per_gal=3.00, station="Costco Gas", odometer=38000.0),
+        RefuelEvent(timestamp=_ny(7, 0, 30), gallons=10.0, price_per_gal=3.00, station="Costco Gas", odometer=38300.0),
+    ]
+    # 0.40 deg lat = ~27.62 mi over 60 min (27.6 mph)
+    telemetry = [
+        _gps(_ny(6, 18, 0) + timedelta(minutes=15 * i), 39.00 + 0.10 * i, -89.50)
+        for i in range(5)
+    ]
+
+    rep_bad_mpg = compute_weekly_earnings_report(stmt, telemetry=telemetry, refuels=bad_mpg_refuels, config=cfg)
+    rep_partial = compute_weekly_earnings_report(stmt, telemetry=telemetry, refuels=partial_refuels, config=cfg)
+
+    assert rep_bad_mpg.tax_deductible_miles == pytest.approx(27.62, abs=0.2)
+    assert rep_partial.tax_deductible_miles == pytest.approx(27.62, abs=0.2)
+
+
 def test_mixed_tank_odometer_scaled_fuel_cashback_and_irs_views() -> None:
     """Slice 2.4 & 2.5: Odometer-scaled tank fuel, card cashback, wear, and effective IRS rate."""
     cfg = load_app_config("config.example.yaml")
     txs = [
-        _tx(18, 0, 19, 0, "delivery", 50.0, day=6, idx=0),
+        _tx(16, 0, 19, 0, "delivery", 50.0, day=6, idx=0),
         _tx(18, 0, 19, 0, "oip_insurance", -0.50, day=6, idx=1),
     ]
     stmt = _base_statement(txs, gross=50.0, base=50.0, tip=0.0, oip=0.50)
@@ -235,15 +297,16 @@ def test_mixed_tank_odometer_scaled_fuel_cashback_and_irs_views() -> None:
         ),
     ]
 
-    # Put 2x as many GPS miles in delivery vs personal inside the tank window (points <=15m apart).
+    # Put 2x as many GPS miles in delivery vs personal inside the tank window (points <=15m apart, <=120 mph, >=80% coverage).
+    # Personal: 10 steps x 0.13759 deg over 100 min (~95.0 mi @ 57 mph).
+    # Delivery: 18 steps x 0.15288 deg over 180 min (~190.0 mi @ 63.3 mph).
+    # Total GPS ~285.0 mi vs 300 odo mi (95% coverage) -> scale ~1.0526 -> 100.0 personal / 200.0 delivery.
     telemetry = [
-        _gps(_ny(5, 12, 0), 39.00, -89.50),
-        _gps(_ny(5, 12, 10), 39.10, -89.50),  # 0.10 deg personal
-        _gps(_ny(6, 18, 0), 39.10, -89.50),
-        _gps(_ny(6, 18, 15), 39.15, -89.50),
-        _gps(_ny(6, 18, 30), 39.20, -89.50),
-        _gps(_ny(6, 18, 45), 39.25, -89.50),
-        _gps(_ny(6, 19, 0), 39.30, -89.50),  # 0.20 deg active delivery
+        _gps(_ny(5, 12, 0) + timedelta(minutes=10 * i), 39.00 + 0.13759 * i, -89.50)
+        for i in range(11)
+    ] + [
+        _gps(_ny(6, 16, 0) + timedelta(minutes=10 * i), 39.00 + 0.15288 * i, -89.50)
+        for i in range(19)
     ]
 
     report = compute_weekly_earnings_report(stmt, telemetry=telemetry, refuels=refuels, config=cfg)
@@ -569,3 +632,198 @@ def test_delayed_settlement_order_does_not_bridge_overnight_shifts() -> None:
     assert report.active_hours < 7.0
     assert report.shifts[0].gross_earnings_usd == pytest.approx(16.04)
     assert report.shifts[1].gross_earnings_usd == pytest.approx(10.00)
+
+
+def test_incentives_excluded_from_shift_and_weekly_earnings_per_mile() -> None:
+    """Uber Quest/promo incentives must be excluded from shift and weekly $/mi, and uncovered shifts excluded from weekly $/mi."""
+    cfg = load_app_config("config.example.yaml")
+
+    def _ny_dt(day: int, hour: int, minute: int = 0) -> datetime:
+        return datetime(2026, 12, day, hour, minute, tzinfo=_NY).astimezone(timezone.utc)
+
+    ws = _ny_dt(14, 4, 0)
+    txs = [
+        # Shift 1 (Dec 16): $90.53 order earnings + $38.00 Quest bonus = $128.53 gross
+        EarningsTransaction(processed_at=_ny_dt(16, 18, 0), event_at=_ny_dt(16, 17, 24), event_type="delivery", raw_label="Delivery", earnings_usd=50.53, line_index=0),
+        EarningsTransaction(processed_at=_ny_dt(16, 18, 5), event_at=_ny_dt(16, 17, 24), event_type="tip", raw_label="Tip", earnings_usd=40.00, line_index=1),
+        EarningsTransaction(processed_at=_ny_dt(16, 18, 5), event_at=_ny_dt(16, 17, 24), event_type="oip_insurance", raw_label="Optional Injury Protection insurance", refund_expense_usd=-1.00, line_index=2),
+        EarningsTransaction(processed_at=_ny_dt(16, 18, 5), event_at=_ny_dt(16, 18, 5), event_type="promotion", raw_label="Incentive - Quest", earnings_usd=38.00, line_index=3),
+        # Shift 2 (Dec 17): $40.00 order earnings, NO telemetry/mileage -> excluded from weekly $/mi denominator & numerator
+        EarningsTransaction(processed_at=_ny_dt(17, 23, 0), event_at=_ny_dt(17, 22, 15), event_type="delivery", raw_label="Delivery", earnings_usd=40.00, line_index=4),
+        EarningsTransaction(processed_at=_ny_dt(17, 23, 0), event_at=_ny_dt(17, 22, 15), event_type="oip_insurance", raw_label="Optional Injury Protection insurance", refund_expense_usd=-0.50, line_index=5),
+    ]
+    stmt = ParsedWeeklyStatement(
+        week_start_utc=ws,
+        week_start_local="2026-12-14",
+        period_start_utc=ws,
+        period_end_utc=_ny_dt(18, 4, 0),
+        starting_balance_usd=0.0,
+        gross_earnings_usd=168.53,
+        base_fare_usd=90.53,
+        tip_usd=40.00,
+        promo_other_earnings_usd=38.00,
+        oip_insurance_usd=1.50,
+        ending_balance_usd=167.03,
+        source_filename="quest.pdf",
+        file_sha256="q" * 64,
+        transactions=txs,
+    )
+    # 0.1447 deg lat ~= 10.0 mi during Shift 1
+    tel = [
+        _gps(_ny_dt(16, 17, 24), 38.2000, -77.50),
+        _gps(_ny_dt(16, 17, 42), 38.2724, -77.50),
+        _gps(_ny_dt(16, 18, 0), 38.3447, -77.50),
+    ]
+    rep = compute_weekly_earnings_report(stmt, telemetry=tel, refuels=[], config=cfg)
+
+    assert rep.promo_other_earnings_usd == pytest.approx(38.00)
+    assert rep.order_earnings_usd == pytest.approx(130.53)
+    sh1, sh2 = rep.shifts
+    assert sh1.gross_earnings_usd == pytest.approx(128.53)
+    assert sh1.order_earnings_usd == pytest.approx(90.53)
+    assert sh1.incentives_usd == pytest.approx(38.00)
+    assert sh1.tax_deductible_miles == pytest.approx(10.0, abs=0.1)
+    assert sh1.earnings_per_mile_usd == pytest.approx(90.53 / sh1.tax_deductible_miles, abs=0.02)
+    assert sh2.mileage_source == "none"
+    assert sh2.earnings_per_mile_usd is None
+    # Weekly $/mi uses only covered Shift 1 ($90.53 / ~10 mi), NOT ($130.53 / 10) and NOT ($168.53 / 10)
+    assert rep.earnings_per_mile_usd == pytest.approx(sh1.earnings_per_mile_usd, abs=0.02)
+
+
+def test_carscanner_zero_gps_uses_speed_integration_and_companion_fallback() -> None:
+    """Zero-(0,0) GPS telemetry integrates speed_mph; missing OBD2 falls back to companion_samples."""
+    cfg = load_app_config("config.example.yaml")
+
+    def _ny_dt(day: int, hour: int, minute: int = 0) -> datetime:
+        return datetime(2026, 12, day, hour, minute, tzinfo=_NY).astimezone(timezone.utc)
+
+    ws = _ny_dt(7, 4, 0)
+    txs = [
+        # Shift 1 (Dec 11): companion GPS only
+        _tx(18, 0, 18, 30, "delivery", 20.0, day=11, idx=0),
+        _tx(18, 0, 18, 30, "oip_insurance", -0.20, day=11, idx=1),
+        # Shift 2 (Dec 12): carscanner_csv with (0.0, 0.0) GPS at 60 mph for 30 min = 30.0 mi
+        _tx(18, 0, 18, 30, "delivery", 30.0, day=12, idx=2),
+        _tx(18, 0, 18, 30, "oip_insurance", -0.30, day=12, idx=3),
+    ]
+    stmt = ParsedWeeklyStatement(
+        week_start_utc=ws,
+        week_start_local="2026-12-07",
+        period_start_utc=ws,
+        period_end_utc=_ny_dt(14, 4, 0),
+        starting_balance_usd=0.0,
+        gross_earnings_usd=50.0,
+        base_fare_usd=50.0,
+        tip_usd=0.0,
+        oip_insurance_usd=0.50,
+        ending_balance_usd=49.50,
+        source_filename="mixed.pdf",
+        file_sha256="m" * 64,
+        transactions=txs,
+    )
+    tel = [
+        TelemetryReading(
+            timestamp=_ny_dt(12, 18, 0) + timedelta(seconds=30 * i),
+            fuel_pct=70.0,
+            lat=0.0,
+            lon=0.0,
+            speed_mph=60.0,
+        )
+        for i in range(61)
+    ]
+    comp = [
+        CompanionSample(timestamp=_ny_dt(11, 18, 0), lat=38.2000, lon=-77.50),
+        CompanionSample(timestamp=_ny_dt(11, 18, 15), lat=38.2724, lon=-77.50),
+        CompanionSample(timestamp=_ny_dt(11, 18, 30), lat=38.3447, lon=-77.50),
+    ]
+    rep = compute_weekly_earnings_report(
+        stmt, telemetry=tel, refuels=[], config=cfg, companion_samples=comp
+    )
+    assert rep.shifts[0].mileage_source == "companion_gps"
+    assert rep.shifts[0].tax_deductible_miles == pytest.approx(10.0, abs=0.1)
+    assert rep.shifts[0].earnings_per_mile_usd == pytest.approx(2.00, abs=0.03)
+    assert rep.shifts[1].mileage_source == "gps"
+    assert rep.shifts[1].tax_deductible_miles == pytest.approx(30.0, abs=0.1)
+    assert rep.shifts[1].earnings_per_mile_usd == pytest.approx(1.00, abs=0.01)
+
+
+def test_compute_order_mileage_map_conserves_shift_miles_and_skips_oip_only() -> None:
+    """Overlapping/stacked orders split active GPS miles without double-counting, and $0 OIP-only rows are excluded."""
+    cfg = load_app_config("config.example.yaml")
+
+    def _ny_dt(hour: int, minute: int = 0) -> datetime:
+        return datetime(2026, 12, 16, hour, minute, tzinfo=_NY).astimezone(timezone.utc)
+
+    ws = datetime(2026, 12, 14, 4, 0, tzinfo=_NY).astimezone(timezone.utc)
+    o1 = _ny_dt(18, 0)
+    o2 = _ny_dt(18, 10)
+    o3_oip = _ny_dt(18, 20)
+    stmt = ParsedWeeklyStatement(
+        week_start_utc=ws,
+        week_start_local="2026-12-14",
+        period_start_utc=ws,
+        period_end_utc=ws + timedelta(days=7),
+        starting_balance_usd=0.0,
+        gross_earnings_usd=20.0,
+        base_fare_usd=12.0,
+        tip_usd=8.0,
+        oip_insurance_usd=0.30,
+        ending_balance_usd=19.70,
+        source_filename="stack.pdf",
+        file_sha256="s" * 64,
+        transactions=[
+            EarningsTransaction(processed_at=_ny_dt(18, 30), event_at=o1, event_type="delivery", raw_label="Delivery", earnings_usd=6.0, line_index=0),
+            EarningsTransaction(processed_at=_ny_dt(18, 30), event_at=o1, event_type="tip", raw_label="Tip", earnings_usd=4.0, line_index=1),
+            EarningsTransaction(processed_at=_ny_dt(18, 40), event_at=o2, event_type="delivery", raw_label="Delivery", earnings_usd=6.0, line_index=2),
+            EarningsTransaction(processed_at=_ny_dt(18, 40), event_at=o2, event_type="tip", raw_label="Tip", earnings_usd=4.0, line_index=3),
+            # $0 OIP-only row (second leg of stack)
+            EarningsTransaction(processed_at=_ny_dt(18, 35), event_at=o3_oip, event_type="oip_insurance", raw_label="Optional Injury Protection insurance", refund_expense_usd=-0.30, line_index=4),
+        ],
+    )
+    # 0.1447 deg lat total = ~10.0 mi across 18:00 -> 18:40
+    tel = [
+        _gps(_ny_dt(18, 0), 38.2000, -77.50),
+        _gps(_ny_dt(18, 20), 38.2724, -77.50),
+        _gps(_ny_dt(18, 40), 38.3447, -77.50),
+    ]
+    order_map = compute_order_mileage_map(
+        statements=[stmt],
+        telemetry=tel,
+        companion_samples=[],
+        refuels=[],
+        config=cfg,
+        valid_order_events={o1, o2},
+    )
+    assert o3_oip not in order_map
+    assert set(order_map.keys()) == {o1, o2}
+    # Total miles across orders equals total in-shift GPS miles (~10.0 mi), not 2x!
+    assert sum(order_map.values()) == pytest.approx(10.0, abs=0.1)
+
+
+def test_compute_weekly_earnings_report_splits_shift_base_fare_and_tips() -> None:
+    """Slice 1: ShiftSummary exposes exact base_fare_usd and tip_usd, excluding incentives and OIP."""
+    cfg = load_app_config("config.example.yaml")
+    txs = [
+        # Shift 1 (day 5): base=10.25, tip=7.50, oip=-0.15
+        _tx(11, 0, 11, 30, "delivery", 5.25, day=5, idx=0),
+        _tx(11, 0, 11, 45, "tip", 4.00, day=5, idx=1),
+        _tx(11, 0, 11, 30, "oip_insurance", -0.15, day=5, idx=2),
+        _tx(11, 50, 12, 20, "delivery", 5.00, day=5, idx=3),
+        _tx(11, 50, 12, 35, "tip", 3.50, day=5, idx=4),
+        # Shift 2 (day 6): base=8.00, tip=6.00, oip=-0.10
+        _tx(17, 0, 17, 30, "delivery", 8.00, day=6, idx=5),
+        _tx(17, 0, 17, 45, "tip", 6.00, day=6, idx=6),
+        _tx(17, 0, 17, 30, "oip_insurance", -0.10, day=6, idx=7),
+    ]
+    # Extra $15.00 promo/incentive in gross_earnings_usd (31.75 order earnings + 15.00 = 46.75)
+    stmt = _base_statement(txs, gross=46.75, base=18.25, tip=13.50, oip=0.25)
+
+    report = compute_weekly_earnings_report(stmt, telemetry=[], refuels=[], config=cfg)
+
+    assert len(report.shifts) == 2
+    assert report.shifts[0].base_fare_usd == pytest.approx(10.25)
+    assert report.shifts[0].tip_usd == pytest.approx(7.50)
+    assert report.shifts[0].incentives_usd == pytest.approx(15.00)
+    assert report.shifts[1].base_fare_usd == pytest.approx(8.00)
+    assert report.shifts[1].tip_usd == pytest.approx(6.00)
+    assert report.shifts[1].incentives_usd == pytest.approx(0.00)

@@ -168,3 +168,54 @@ def test_refuel_endpoints_auth_persistence_sheets_and_comparison(tmp_path: Path)
     assert sa["last_odometer"] == pytest.approx(39046.2)
     assert len(sa["recent_comparisons"]) == 1
     store.close()
+
+
+def test_refuel_post_treats_odometer_typed_as_trip_miles_as_odometer(tmp_path: Path) -> None:
+    store = FuelAdvisorStore(tmp_path / "refuel_odo_guard.db")
+    cfg = load_app_config("config.example.yaml")
+    t0 = datetime(2026, 12, 1, 18, 0, tzinfo=timezone.utc)
+    now = t0 + timedelta(days=17)
+
+    store.record_refuel(
+        RefuelEvent(
+            timestamp=t0,
+            gallons=9.27,
+            price_per_gal=2.899,
+            station="Costco Gas",
+            odometer=38327.4,
+            card_used="costco_visa",
+            is_costco=True,
+            is_full_tank=True,
+        )
+    )
+
+    app = create_app(
+        store=store,
+        station_provider=_StubStationProvider(),  # type: ignore[arg-type]
+        notifier=_StubNotifier(),  # type: ignore[arg-type]
+        config=cfg,
+        api_key="test-key",
+        now_fn=lambda: now,
+        refuel_sync=_FakeRefuelSync(),
+        obd_sheets_sync=_FakeObdSheetsSync(),
+    )
+    client = TestClient(app)
+
+    post_resp = client.post(
+        "/api/v1/refuels",
+        headers={"X-API-Key": "test-key"},
+        json={
+            "trip_miles": 39608.0,
+            "displayed_mpg": 29.7,
+            "price_per_gal": 2.999,
+            "gallons": 7.687,
+            "card_used": "Citi Costco",
+            "station": "Costco Gas",
+            "is_full_tank": True,
+        },
+    )
+    assert post_resp.status_code == 200
+    body = post_resp.json()
+    assert body["odometer"] == pytest.approx(39608.0)
+    assert body["trip_miles"] is None
+    store.close()

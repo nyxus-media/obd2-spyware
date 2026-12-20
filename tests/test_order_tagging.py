@@ -16,6 +16,7 @@ from mazda_fuel_advisor.models import (
     EarningsTransaction,
     GeocodeResult,
     NotificationEvent,
+    OrderTagRecord,
     ParsedWeeklyStatement,
     TelemetryReading,
     TimelineVisit,
@@ -618,5 +619,90 @@ async def test_mcp_service_order_tagging_workflow(tmp_path: Path) -> None:
 
         analytics = svc.get_tip_area_analytics(area="Northside Custom")
         assert analytics["buckets"][0]["avg_tip_usd"] == pytest.approx(4.50)
+
+        # Verify order_miles_by_event_at populates $/mi in list_delivery_orders and query_order_tip_analytics
+        from mazda_fuel_advisor.order_tagging import list_delivery_orders, query_order_tip_analytics
+
+        miles_map = {t0: 4.75}
+        listed_mi = list_delivery_orders(store, cfg, order_miles_by_event_at=miles_map)
+        assert listed_mi["orders"][0]["miles"] == pytest.approx(4.75)
+        assert listed_mi["orders"][0]["earnings_per_mile_usd"] == pytest.approx(9.50 / 4.75, abs=0.01)
+
+        bucket_mi = query_order_tip_analytics(store, cfg, area="Northside Custom", order_miles_by_event_at=miles_map)
+        assert bucket_mi["buckets"][0]["gps_order_count"] == 1
+        assert bucket_mi["buckets"][0]["total_miles"] == pytest.approx(4.75)
+        assert bucket_mi["buckets"][0]["earnings_per_mile_usd"] == pytest.approx(9.50 / 4.75, abs=0.01)
+    finally:
+        store.close()
+
+
+def test_query_order_tip_analytics_groups_and_filters_by_day_of_week_in_local_tz(tmp_path: Path) -> None:
+    """Slice 2: Groups and filters by local-timezone day_of_week (including UTC midnight rollover)."""
+    store = FuelAdvisorStore(tmp_path / "dow_tags.db")
+    cfg = load_app_config("config.example.yaml")
+    try:
+        # 2026-12-11 is Friday in America/New_York (EST = UTC-5)
+        # 2026-12-11T23:00:00Z -> Fri 18:00 EST (dinner)
+        # 2026-12-12T00:00:00Z -> Fri 19:00 EST (dinner)
+        # 2026-12-12T02:30:00Z -> Fri 21:30 EST (late_night, UTC Saturday!)
+        # 2026-12-13T17:30:00Z -> Sun 12:30 EST (lunch)
+        t_fri1 = datetime(2026, 12, 11, 23, 0, tzinfo=timezone.utc)
+        t_fri2 = datetime(2026, 12, 12, 0, 0, tzinfo=timezone.utc)
+        t_fri3 = datetime(2026, 12, 12, 2, 30, tzinfo=timezone.utc)
+        t_sun1 = datetime(2026, 12, 13, 17, 30, tzinfo=timezone.utc)
+
+        for ev, base, tip in [
+            (t_fri1, 4.00, 6.00),
+            (t_fri2, 5.00, 10.00),
+            (t_fri3, 3.00, 0.00),
+            (t_sun1, 6.00, 8.00),
+        ]:
+            store.upsert_order_tag_auto(
+                OrderTagRecord(
+                    order_event_at=ev,
+                    base_fare_usd=base,
+                    tip_usd=tip,
+                    pickup_raw_area="Downtown",
+                    pickup_source="companion_gps",
+                    dropoff_raw_area="Oakridge",
+                    dropoff_source="companion_gps",
+                )
+            )
+
+        miles_map = {t_fri1: 5.0, t_fri2: 5.0, t_sun1: 7.0}
+        res = query_order_tip_analytics(
+            store,
+            cfg,
+            group_by=("day_of_week", "time_of_day_block"),
+            order_miles_by_event_at=miles_map,
+        )
+        by_key = {(b["day_of_week"], b["time_of_day_block"]): b for b in res["buckets"]}
+        assert set(by_key.keys()) == {
+            ("Fri", "dinner"),
+            ("Fri", "late_night"),
+            ("Sun", "lunch"),
+        }
+
+        fri_din = by_key[("Fri", "dinner")]
+        assert fri_din["order_count"] == 2
+        assert fri_din["tipped_order_count"] == 2
+        assert fri_din["total_base_fare_usd"] == pytest.approx(9.00)
+        assert fri_din["total_tip_usd"] == pytest.approx(16.00)
+        assert fri_din["total_payout_usd"] == pytest.approx(25.00)
+        assert fri_din["avg_tip_usd"] == pytest.approx(8.00)
+        assert fri_din["median_tip_usd"] == pytest.approx(8.00)
+        assert fri_din["p75_tip_usd"] == pytest.approx(9.00)
+        assert fri_din["tip_share_pct"] == pytest.approx(64.00)
+        assert fri_din["earnings_per_mile_usd"] == pytest.approx(2.50)
+
+        fri_only = query_order_tip_analytics(
+            store,
+            cfg,
+            day_of_week="Fri",
+            group_by=("day_of_week",),
+        )
+        assert len(fri_only["buckets"]) == 1
+        assert fri_only["buckets"][0]["day_of_week"] == "Fri"
+        assert fri_only["buckets"][0]["order_count"] == 3
     finally:
         store.close()

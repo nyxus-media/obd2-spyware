@@ -45,9 +45,27 @@ data class NotificationEventDto(
 )
 
 @Serializable
+data class OfferCaptureDto(
+    val timestamp: String,
+    val source: String,
+    @SerialName("package_name") val packageName: String,
+    @SerialName("display_id") val displayId: Int = 0,
+    @SerialName("raw_text_nodes") val rawTextNodes: List<String> = emptyList(),
+    @SerialName("raw_node_ids") val rawNodeIds: List<String> = emptyList(),
+    @SerialName("extras_json") val extrasJson: String? = null,
+    @SerialName("parsed_payout_usd") val parsedPayoutUsd: Double? = null,
+    @SerialName("parsed_offer_miles") val parsedOfferMiles: Double? = null,
+    @SerialName("parsed_est_minutes") val parsedEstMinutes: Int? = null,
+    @SerialName("parsed_dropoff_hint") val parsedDropoffHint: String? = null,
+    @SerialName("device_lat") val deviceLat: Double? = null,
+    @SerialName("device_lon") val deviceLon: Double? = null,
+)
+
+@Serializable
 data class CompanionBatchPayload(
     val samples: List<CompanionSampleDto> = emptyList(),
     val notifications: List<NotificationEventDto> = emptyList(),
+    @SerialName("offer_captures") val offerCaptures: List<OfferCaptureDto> = emptyList(),
 )
 
 @Serializable
@@ -57,6 +75,8 @@ data class BatchAck(
     @SerialName("samples_skipped") val samplesSkipped: Int = 0,
     @SerialName("notifications_inserted") val notificationsInserted: Int = 0,
     @SerialName("notifications_skipped") val notificationsSkipped: Int = 0,
+    @SerialName("offers_inserted") val offersInserted: Int = 0,
+    @SerialName("offers_skipped") val offersSkipped: Int = 0,
 )
 
 @Serializable

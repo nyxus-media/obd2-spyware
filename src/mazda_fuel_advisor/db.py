@@ -17,6 +17,7 @@ from mazda_fuel_advisor.models import (
     GeocodeResult,
     ManualShiftMileage,
     NotificationEvent,
+    OfferCapture,
     OrderTagRecord,
     ParsedWeeklyStatement,
     RankedStation,
@@ -223,6 +224,26 @@ class FuelAdvisorStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_notification_events_ts
                     ON notification_events(timestamp);
+
+                CREATE TABLE IF NOT EXISTS offer_captures (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    package_name TEXT NOT NULL,
+                    display_id INTEGER NOT NULL DEFAULT 0,
+                    raw_text_nodes_json TEXT NOT NULL DEFAULT '[]',
+                    raw_node_ids_json TEXT NOT NULL DEFAULT '[]',
+                    extras_json TEXT,
+                    parsed_payout_usd REAL,
+                    parsed_offer_miles REAL,
+                    parsed_est_minutes INTEGER,
+                    parsed_dropoff_hint TEXT,
+                    device_lat REAL,
+                    device_lon REAL,
+                    UNIQUE(timestamp, source, package_name, display_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_offer_captures_ts
+                    ON offer_captures(timestamp);
 
                 CREATE TABLE IF NOT EXISTS timeline_visits (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1301,6 +1322,87 @@ class FuelAdvisorStore:
                 event_kind=row["event_kind"],
                 title=row["title"],
                 summary=row["summary"],
+            )
+            for row in rows
+        ]
+
+    def upsert_offer_captures_batch(
+        self, captures: Sequence[OfferCapture]
+    ) -> tuple[int, int]:
+        """Idempotently store passive offer captures; returns (inserted, skipped)."""
+        if not captures:
+            return (0, 0)
+        inserted = 0
+        skipped = 0
+        with self._lock:
+            for cap in captures:
+                ts_iso = _dt_to_iso(cap.timestamp)
+                existing = self._conn.execute(
+                    """
+                    SELECT id FROM offer_captures
+                    WHERE timestamp = ? AND source = ? AND package_name = ? AND display_id = ?
+                    LIMIT 1
+                    """,
+                    (ts_iso, cap.source, cap.package_name, cap.display_id),
+                ).fetchone()
+                if existing is not None:
+                    skipped += 1
+                    continue
+                self._conn.execute(
+                    """
+                    INSERT INTO offer_captures (
+                        timestamp, source, package_name, display_id,
+                        raw_text_nodes_json, raw_node_ids_json, extras_json,
+                        parsed_payout_usd, parsed_offer_miles, parsed_est_minutes,
+                        parsed_dropoff_hint, device_lat, device_lon
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ts_iso,
+                        cap.source,
+                        cap.package_name,
+                        cap.display_id,
+                        json.dumps(cap.raw_text_nodes),
+                        json.dumps(cap.raw_node_ids),
+                        cap.extras_json,
+                        cap.parsed_payout_usd,
+                        cap.parsed_offer_miles,
+                        cap.parsed_est_minutes,
+                        cap.parsed_dropoff_hint,
+                        cap.device_lat,
+                        cap.device_lon,
+                    ),
+                )
+                inserted += 1
+            self._conn.commit()
+        return (inserted, skipped)
+
+    def list_offer_captures(self, limit: int = 100) -> list[OfferCapture]:
+        """Return captured offer snapshots newest-first."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM offer_captures
+                ORDER BY timestamp DESC, id DESC
+                LIMIT ?
+                """,
+                (max(1, limit),),
+            ).fetchall()
+        return [
+            OfferCapture(
+                timestamp=_iso_to_dt(row["timestamp"]),
+                source=row["source"],
+                package_name=row["package_name"],
+                display_id=int(row["display_id"]),
+                raw_text_nodes=json.loads(row["raw_text_nodes_json"] or "[]"),
+                raw_node_ids=json.loads(row["raw_node_ids_json"] or "[]"),
+                extras_json=row["extras_json"],
+                parsed_payout_usd=row["parsed_payout_usd"],
+                parsed_offer_miles=row["parsed_offer_miles"],
+                parsed_est_minutes=row["parsed_est_minutes"],
+                parsed_dropoff_hint=row["parsed_dropoff_hint"],
+                device_lat=row["device_lat"],
+                device_lon=row["device_lon"],
             )
             for row in rows
         ]

@@ -28,7 +28,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -55,7 +55,7 @@ class MainActivity : ComponentActivity() {
 private fun MazdaFuelAdvisorApp(vm: MainViewModel = viewModel()) {
     val ctx = LocalContext.current
     val state by vm.ui.collectAsState()
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
 
     LaunchedEffect(vm) {
         vm.toasts.collect { msg ->
@@ -141,6 +141,7 @@ private fun MazdaFuelAdvisorApp(vm: MainViewModel = viewModel()) {
                 )
                 1 -> RefuelScreen(
                     state = state,
+                    onUpdateDraft = vm::updateRefuelDraft,
                     onSubmitRefuel = vm::submitRefuel,
                     onRefreshSummary = vm::loadRefuelSummary,
                 )
@@ -157,6 +158,10 @@ private fun MazdaFuelAdvisorApp(vm: MainViewModel = viewModel()) {
                     onRefreshObdDevices = vm::refreshPairedObdDevices,
                     onSelectObdDevice = vm::selectObdDevice,
                     onProbePids = vm::probeMazda3Pids,
+                    onTogglePassiveOfferCapture = vm::setPassiveOfferCapture,
+                    onToggleMirrorNtfy = vm::setMirrorNtfyToAndroidAuto,
+                    onToggleMirrorNtfyOnlyInCar = vm::setMirrorNtfyOnlyInCar,
+                    onSendTestAaBanner = vm::sendTestAndroidAutoBanner,
                 )
             }
         }

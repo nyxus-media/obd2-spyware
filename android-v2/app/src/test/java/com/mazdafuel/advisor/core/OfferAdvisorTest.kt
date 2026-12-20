@@ -1,0 +1,119 @@
+package com.mazdafuel.advisor.core
+
+import java.io.ByteArrayInputStream
+import java.util.zip.GZIPInputStream
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class OfferAdvisorTest {
+    @Test
+    fun `parser detects and extracts payout miles minutes and dropoff`() {
+        val nodes = listOf(
+            "Exclusive",
+            "$11.43",
+            "28 min (6.8 mi)",
+            "Plank Rd & Central Park Blvd, Fredericksburg, VA",
+            "Accept",
+        )
+        assertTrue(OfferTextParser.looksLikeOffer(nodes))
+        val parsed = OfferTextParser.parse(nodes)
+        assertEquals(11.43, parsed.payoutUsd!!, 0.01)
+        assertEquals(6.8, parsed.offerMiles!!, 0.01)
+        assertEquals(28, parsed.estMinutes)
+        assertEquals("Plank Rd & Central Park Blvd, Fredericksburg, VA", parsed.dropoffHint)
+
+        assertFalse(OfferTextParser.looksLikeOffer(listOf("You are currently online.")))
+        assertFalse(
+            OfferTextParser.looksLikeOffer(
+                listOf("Last Delivery trip", "$20.85", "18 points", "You're online"),
+            ),
+        )
+        assertTrue(
+            OfferTextParser.looksLikeOffer(
+                listOf("Last Delivery trip", "$20.85", "Exclusive", "$11.50", "24 min (5.2 mi)", "Accept"),
+            ),
+        )
+        assertFalse(
+            OfferTextParser.looksLikeOffer(
+                listOf("Earnings Activity", "$7.86", "\u2068Delivery\u2069 · \u206818 min 22 sec\u2069 · \u20686.33 mi\u2069"),
+            ),
+        )
+    }
+
+    @Test
+    fun `parser strips Unicode isolates from miles and minutes`() {
+        val nodes = listOf(
+            "Exclusive",
+            "$7.86",
+            "\u2068Delivery\u2069 · \u206818 min 22 sec\u2069 · \u20686.33 mi\u2069",
+            "Accept",
+        )
+        assertTrue(OfferTextParser.looksLikeOffer(nodes))
+        val parsed = OfferTextParser.parse(nodes)
+        assertEquals(7.86, parsed.payoutUsd!!, 0.01)
+        assertEquals(6.33, parsed.offerMiles!!, 0.01)
+        assertEquals(18, parsed.estMinutes)
+    }
+
+    @Test
+    fun `evaluator applies Central Park return deadhead and AR cushion`() {
+        val cfg = StagingHubConfig()
+
+        val inZone = OfferEvaluator.evaluate(
+            payoutUsd = 10.0,
+            offerMiles = 5.0,
+            dropoffLat = 38.3016,
+            dropoffLon = -77.5096,
+            config = cfg,
+        )
+        assertEquals(0.0, inZone.returnDeadheadMiles, 0.01)
+        assertEquals(2.0, inZone.effectiveUsdPerMile, 0.01)
+        assertEquals("TAKE", inZone.verdict)
+
+        val outOfZone = OfferEvaluator.evaluate(
+            payoutUsd = 10.0,
+            offerMiles = 6.0,
+            dropoffLat = 38.1745,
+            dropoffLon = -77.3865,
+            config = cfg,
+        )
+        assertTrue(outOfZone.returnDeadheadMiles > 10.0)
+        assertTrue(outOfZone.effectiveUsdPerMile < 1.0)
+        assertEquals("SKIP", outOfZone.verdict)
+
+        val borderline = OfferEvaluator.evaluate(
+            payoutUsd = 6.25,
+            offerMiles = 5.0,
+            dropoffLat = 38.3016,
+            dropoffLon = -77.5096,
+            config = cfg,
+            currentArPct = 62.0,
+        )
+        assertEquals("BORDERLINE", borderline.verdict)
+        assertTrue(borderline.bannerText.contains("AR +12%"))
+    }
+
+    @Test
+    fun `SyncBatchBuilder encodes offer_captures into gzipped companion payload`() {
+        val cap = OfferCaptureDto(
+            timestamp = "2026-12-18T03:45:00Z",
+            source = "accessibility_node",
+            packageName = "com.ubercab.driver",
+            displayId = 0,
+            rawTextNodes = listOf("$10.00", "5.0 mi"),
+            parsedPayoutUsd = 10.0,
+            parsedOfferMiles = 5.0,
+        )
+        val gz = SyncBatchBuilder.encodeGzip(
+            samples = emptyList(),
+            notifications = emptyList(),
+            offerCaptures = listOf(cap),
+        )
+        val jsonText = GZIPInputStream(ByteArrayInputStream(gz)).bufferedReader().readText()
+        assertTrue(jsonText.contains("offer_captures"))
+        assertTrue(jsonText.contains("accessibility_node"))
+        assertTrue(jsonText.contains("10.0"))
+    }
+}

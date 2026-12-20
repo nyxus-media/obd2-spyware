@@ -163,6 +163,19 @@ class OrderTaggingConfig(BaseModel):
     )
 
 
+class OfferAdvisorConfig(BaseModel):
+    """Staging hub and $/mi thresholds for live Uber Driver offer evaluation."""
+
+    staging_name: str = "Central Park"
+    staging_lat: float = 38.3016
+    staging_lon: float = -77.5096
+    staging_free_radius_miles: float = 1.5
+    return_road_factor: float = 1.3
+    floor_usd_per_mile: float = 1.00
+    target_usd_per_mile: float = 1.50
+    min_acceptance_rate_pct: float = 50.0
+
+
 class AppConfig(BaseModel):
     vehicle: VehicleConfig = Field(default_factory=VehicleConfig)
     smoothing: SmoothingConfig = Field(default_factory=SmoothingConfig)
@@ -177,6 +190,7 @@ class AppConfig(BaseModel):
     )
     earnings: EarningsConfig = Field(default_factory=EarningsConfig)
     order_tagging: OrderTaggingConfig = Field(default_factory=OrderTaggingConfig)
+    offer_advisor: OfferAdvisorConfig = Field(default_factory=OfferAdvisorConfig)
 
 
 class RuntimeSettings(BaseSettings):

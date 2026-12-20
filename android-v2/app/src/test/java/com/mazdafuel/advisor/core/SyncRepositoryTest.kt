@@ -8,9 +8,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-private class InMemoryPendingStore : PendingSyncStore {
+private class InMemoryPendingStore(private val pageLimitOverride: Int? = null) : PendingSyncStore {
     val samples = linkedMapOf<Long, CompanionSampleDto>()
     val notifications = linkedMapOf<Long, NotificationEventDto>()
+    val offerCaptures = linkedMapOf<Long, OfferCaptureDto>()
     val refuels = linkedMapOf<Long, RefuelEntryRequestDto>()
     private var nextId = 1L
 
@@ -22,18 +23,25 @@ private class InMemoryPendingStore : PendingSyncStore {
         notifications[nextId++] = n
     }
 
+    fun addOfferCapture(o: OfferCaptureDto) {
+        offerCaptures[nextId++] = o
+    }
+
     fun addRefuel(r: RefuelEntryRequestDto) {
         refuels[nextId++] = r
     }
 
     override suspend fun getPendingSamples(limit: Int): List<Pair<Long, CompanionSampleDto>> =
-        samples.entries.take(limit).map { it.key to it.value }
+        samples.entries.take(pageLimitOverride ?: limit).map { it.key to it.value }
 
     override suspend fun getPendingNotifications(limit: Int): List<Pair<Long, NotificationEventDto>> =
-        notifications.entries.take(limit).map { it.key to it.value }
+        notifications.entries.take(pageLimitOverride ?: limit).map { it.key to it.value }
+
+    override suspend fun getPendingOfferCaptures(limit: Int): List<Pair<Long, OfferCaptureDto>> =
+        offerCaptures.entries.take(pageLimitOverride ?: limit).map { it.key to it.value }
 
     override suspend fun getPendingRefuels(limit: Int): List<Pair<Long, RefuelEntryRequestDto>> =
-        refuels.entries.take(limit).map { it.key to it.value }
+        refuels.entries.take(pageLimitOverride ?: limit).map { it.key to it.value }
 
     override suspend fun deleteSamplesByIds(ids: List<Long>) {
         ids.forEach { samples.remove(it) }
@@ -43,11 +51,16 @@ private class InMemoryPendingStore : PendingSyncStore {
         ids.forEach { notifications.remove(it) }
     }
 
+    override suspend fun deleteOfferCapturesByIds(ids: List<Long>) {
+        ids.forEach { offerCaptures.remove(it) }
+    }
+
     override suspend fun deleteRefuelsByIds(ids: List<Long>) {
         ids.forEach { refuels.remove(it) }
     }
 
-    override suspend fun countPending(): Int = samples.size + notifications.size + refuels.size
+    override suspend fun countPending(): Int =
+        samples.size + notifications.size + offerCaptures.size + refuels.size
 }
 
 private class FakeApiTransport(var shouldFail: Boolean = false) : ApiTransport {
@@ -176,5 +189,46 @@ class SyncRepositoryTest {
             assertEquals(0, online.remainingCount)
             assertEquals(1, transport.postedRefuels.size)
             assertEquals(0, store.countPending())
+        }
+
+    @Test
+    fun `blank gearhead captures drop locally without upload and multi-batch queues drain completely`() =
+        runTest {
+            val store = InMemoryPendingStore(pageLimitOverride = 2).apply {
+                repeat(3) { idx ->
+                    addOfferCapture(
+                        OfferCaptureDto(
+                            timestamp = "2026-12-19T23:00:0${idx}Z",
+                            source = "accessibility_node",
+                            packageName = "com.google.android.projection.gearhead",
+                            displayId = 2052,
+                            rawTextNodes = emptyList(),
+                        ),
+                    )
+                }
+                addOfferCapture(
+                    OfferCaptureDto(
+                        timestamp = "2026-12-19T23:00:05Z",
+                        source = "notification_extras",
+                        packageName = "com.ubercab.driver",
+                        displayId = 0,
+                        rawTextNodes = listOf("Uber Request"),
+                    ),
+                )
+            }
+            val transport = FakeApiTransport(shouldFail = false)
+            val repo = SyncRepository(store, transport)
+
+            val res = repo.flushPending(isOnWifi = true, wifiOnlyEnabled = false)
+            assertEquals(0, res.remainingCount)
+            assertEquals(1, res.uploadedCount)
+            assertEquals(1, transport.uploadedGzipBytes.size)
+            assertEquals(0, store.countPending())
+
+            val uploadedJson = GZIPInputStream(ByteArrayInputStream(transport.uploadedGzipBytes.single()))
+                .bufferedReader()
+                .readText()
+            assertTrue(uploadedJson.contains("Uber Request"))
+            assertTrue(!uploadedJson.contains("2052"))
         }
 }

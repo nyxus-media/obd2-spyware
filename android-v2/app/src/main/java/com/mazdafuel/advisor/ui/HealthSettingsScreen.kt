@@ -42,6 +42,10 @@ fun HealthSettingsScreen(
     onRefreshObdDevices: () -> Unit = {},
     onSelectObdDevice: (PairedObdDevice) -> Unit = {},
     onProbePids: () -> Unit = {},
+    onTogglePassiveOfferCapture: (Boolean) -> Unit = {},
+    onToggleMirrorNtfy: (Boolean) -> Unit = {},
+    onToggleMirrorNtfyOnlyInCar: (Boolean) -> Unit = {},
+    onSendTestAaBanner: () -> Unit = {},
 ) {
     val ctx = LocalContext.current
     var url by remember(state.serverBaseUrl) { mutableStateOf(state.serverBaseUrl) }
@@ -149,8 +153,69 @@ fun HealthSettingsScreen(
                     onClick = { ctx.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text("Enable Uber Driver Notification Access")
+                    Text("Enable Notification Access (Uber & ntfy)")
                 }
+            }
+        }
+
+        // Offer Advisor & Android Auto (Shadow Mode)
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Offer Advisor & Android Auto (Shadow Mode)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text(
+                    "Staging Hub: Central Park (38.3016, -77.5096) • 1.5 mi free radius • $1.00/mi floor • $1.50/mi target",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Passive Offer Capture (Read-Only)")
+                    Switch(
+                        checked = state.passiveOfferCaptureEnabled,
+                        onCheckedChange = onTogglePassiveOfferCapture,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Mirror ntfy to Android Auto")
+                    Switch(
+                        checked = state.mirrorNtfyToAndroidAuto,
+                        onCheckedChange = onToggleMirrorNtfy,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Only when Android Auto connected")
+                    Switch(
+                        checked = state.mirrorNtfyOnlyInCar,
+                        enabled = state.mirrorNtfyToAndroidAuto,
+                        onCheckedChange = onToggleMirrorNtfyOnlyInCar,
+                    )
+                }
+                OutlinedButton(
+                    onClick = { ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Enable Offer Capture Accessibility")
+                }
+                Button(
+                    onClick = onSendTestAaBanner,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Test Android Auto Banner")
+                }
+                Text(
+                    "Sideloaded APK note: in Android Auto Developer settings, enable Unknown sources and Show first line of conversations.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
         }
 

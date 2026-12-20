@@ -233,6 +233,9 @@ class SensorRecorderService : Service(), SensorEventListener {
     }
 
     private fun fireSafetyNotification(id: Int, title: String, message: String) {
+        if (AndroidAutoBannerNotifier.postSafetyBanner(this, id, title, message)) {
+            return
+        }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val notif = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
             .setContentTitle(title)

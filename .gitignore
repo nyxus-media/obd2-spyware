@@ -9,10 +9,12 @@ __pycache__/
 data/
 android/local.properties
 android/.gradle/
+android/.kotlin/
 android/build/
 android/app/build/
 android-v2/local.properties
 android-v2/.gradle/
+android-v2/.kotlin/
 android-v2/build/
 android-v2/app/build/
 config.yaml

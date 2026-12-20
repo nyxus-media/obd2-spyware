@@ -5,10 +5,12 @@ import java.io.InputStream
 interface PendingSyncStore {
     suspend fun getPendingSamples(limit: Int = 500): List<Pair<Long, CompanionSampleDto>>
     suspend fun getPendingNotifications(limit: Int = 200): List<Pair<Long, NotificationEventDto>>
+    suspend fun getPendingOfferCaptures(limit: Int = 200): List<Pair<Long, OfferCaptureDto>> = emptyList()
     suspend fun getPendingTelemetry(limit: Int = 500): List<Pair<Long, TelemetryReadingDto>> = emptyList()
     suspend fun getPendingRefuels(limit: Int = 50): List<Pair<Long, RefuelEntryRequestDto>> = emptyList()
     suspend fun deleteSamplesByIds(ids: List<Long>)
     suspend fun deleteNotificationsByIds(ids: List<Long>)
+    suspend fun deleteOfferCapturesByIds(ids: List<Long>) {}
     suspend fun deleteTelemetryByIds(ids: List<Long>) {}
     suspend fun deleteRefuelsByIds(ids: List<Long>) {}
     suspend fun countPending(): Int
@@ -61,66 +63,93 @@ class SyncRepository(
             )
         }
 
-        val pendingSamples = store.getPendingSamples()
-        val pendingNotifs = store.getPendingNotifications()
-        val pendingTel = store.getPendingTelemetry()
-        val pendingRefuels = store.getPendingRefuels()
         var uploaded = 0
+        val maxRounds = 100
+        for (round in 0 until maxRounds) {
+            if (store.countPending() == 0) break
 
-        if (pendingSamples.isNotEmpty() || pendingNotifs.isNotEmpty()) {
-            val gz = SyncBatchBuilder.encodeGzip(
-                samples = pendingSamples.map { it.second },
-                notifications = pendingNotifs.map { it.second },
-            )
-            val res = transport.postCompanionBatchGzip(gz)
-            if (res.isFailure) {
-                val err = res.exceptionOrNull()
-                return SyncFlushResult(
-                    uploadedCount = uploaded,
-                    remainingCount = store.countPending(),
-                    hadError = true,
-                    errorMessage = err?.message,
-                )
-            }
-            store.deleteSamplesByIds(pendingSamples.map { it.first })
-            store.deleteNotificationsByIds(pendingNotifs.map { it.first })
-            uploaded += pendingSamples.size + pendingNotifs.size
-        }
+            val pendingSamples = store.getPendingSamples()
+            val pendingNotifs = store.getPendingNotifications()
+            val pendingOffers = store.getPendingOfferCaptures()
+            val pendingTel = store.getPendingTelemetry()
+            val pendingRefuels = store.getPendingRefuels()
 
-        if (pendingTel.isNotEmpty()) {
-            val telGz = SyncBatchBuilder.encodeTelemetryBatchGzip(pendingTel.map { it.second })
-            val telRes = transport.postTelemetryBatchGzip(telGz)
-            if (telRes.isFailure) {
-                val err = telRes.exceptionOrNull()
-                return SyncFlushResult(
-                    uploadedCount = uploaded,
-                    remainingCount = store.countPending(),
-                    hadError = true,
-                    errorMessage = err?.message,
-                )
+            val (blankGearhead, realOffers) = pendingOffers.partition {
+                it.second.packageName == GEARHEAD_PACKAGE && it.second.rawTextNodes.isEmpty()
             }
-            store.deleteTelemetryByIds(pendingTel.map { it.first })
-            uploaded += pendingTel.size
-        }
+            var madeProgress = false
 
-        for ((id, refuel) in pendingRefuels) {
-            val refRes = transport.postRefuel(refuel)
-            if (refRes.isFailure) {
-                val err = refRes.exceptionOrNull()
-                return SyncFlushResult(
-                    uploadedCount = uploaded,
-                    remainingCount = store.countPending(),
-                    hadError = true,
-                    errorMessage = err?.message,
-                )
+            if (blankGearhead.isNotEmpty()) {
+                store.deleteOfferCapturesByIds(blankGearhead.map { it.first })
+                madeProgress = true
             }
-            store.deleteRefuelsByIds(listOf(id))
-            uploaded += 1
+
+            if (pendingSamples.isNotEmpty() || pendingNotifs.isNotEmpty() || realOffers.isNotEmpty()) {
+                val gz = SyncBatchBuilder.encodeGzip(
+                    samples = pendingSamples.map { it.second },
+                    notifications = pendingNotifs.map { it.second },
+                    offerCaptures = realOffers.map { it.second },
+                )
+                val res = transport.postCompanionBatchGzip(gz)
+                if (res.isFailure) {
+                    val err = res.exceptionOrNull()
+                    return SyncFlushResult(
+                        uploadedCount = uploaded,
+                        remainingCount = store.countPending(),
+                        hadError = true,
+                        errorMessage = err?.message,
+                    )
+                }
+                store.deleteSamplesByIds(pendingSamples.map { it.first })
+                store.deleteNotificationsByIds(pendingNotifs.map { it.first })
+                store.deleteOfferCapturesByIds(realOffers.map { it.first })
+                uploaded += pendingSamples.size + pendingNotifs.size + realOffers.size
+                madeProgress = true
+            }
+
+            if (pendingTel.isNotEmpty()) {
+                val telGz = SyncBatchBuilder.encodeTelemetryBatchGzip(pendingTel.map { it.second })
+                val telRes = transport.postTelemetryBatchGzip(telGz)
+                if (telRes.isFailure) {
+                    val err = telRes.exceptionOrNull()
+                    return SyncFlushResult(
+                        uploadedCount = uploaded,
+                        remainingCount = store.countPending(),
+                        hadError = true,
+                        errorMessage = err?.message,
+                    )
+                }
+                store.deleteTelemetryByIds(pendingTel.map { it.first })
+                uploaded += pendingTel.size
+                madeProgress = true
+            }
+
+            for ((id, refuel) in pendingRefuels) {
+                val refRes = transport.postRefuel(refuel)
+                if (refRes.isFailure) {
+                    val err = refRes.exceptionOrNull()
+                    return SyncFlushResult(
+                        uploadedCount = uploaded,
+                        remainingCount = store.countPending(),
+                        hadError = true,
+                        errorMessage = err?.message,
+                    )
+                }
+                store.deleteRefuelsByIds(listOf(id))
+                uploaded += 1
+                madeProgress = true
+            }
+
+            if (!madeProgress) break
         }
 
         return SyncFlushResult(
             uploadedCount = uploaded,
             remainingCount = store.countPending(),
         )
+    }
+
+    companion object {
+        private const val GEARHEAD_PACKAGE = "com.google.android.projection.gearhead"
     }
 }
