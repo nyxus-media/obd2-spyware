@@ -459,6 +459,12 @@ class IgnitionCycleSummary(BaseModel):
     is_cold_start: bool
     start_coolant_c: float | None = None
     end_coolant_c: float | None = None
+    max_coolant_c: float | None = None
+    max_coolant_15m_c: float | None = None
+    ambient_temp_c: float | None = None
+    weather_temp_c: float | None = None
+    weather_precip_mm: float | None = None
+    weather_wind_kph: float | None = None
     warmup_seconds: int | None = None
     resting_voltage_v: float | None = None
     avg_charging_voltage_v: float | None = None
@@ -542,6 +548,8 @@ class TripEnrichmentResult(BaseModel):
     climb_meters: float
     descent_meters: float
     weather_cache_hit: bool
+    weather_hours_fetched: int = 0
+    weather_hours_cache_hits: int = 0
     weather: WeatherObservation | None = None
 
     @field_validator("trip_start_utc")

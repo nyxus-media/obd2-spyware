@@ -36,6 +36,7 @@ def _reading(
     ltft_pct: float | None = 1.5,
     engine_load_pct: float | None = 35.0,
     control_module_v: float | None = 14.2,
+    ambient_temp_c: float | None = None,
 ) -> TelemetryReading:
     return TelemetryReading(
         timestamp=ts,
@@ -48,6 +49,7 @@ def _reading(
         rpm=rpm,
         engine_load_pct=engine_load_pct,
         coolant_temp_c=coolant_temp_c,
+        ambient_temp_c=ambient_temp_c,
         ltft_pct=ltft_pct,
         run_time_sec=run_time_sec,
         control_module_v=control_module_v,
@@ -624,3 +626,156 @@ def test_cranking_voltage_dip_excluded_from_resting_voltage_and_true_low_resting
         now=base + timedelta(hours=4, minutes=30),
     )
     assert not any(a.anomaly_key == "charging_voltage" for a in anom_f)
+
+
+def test_warm_ltft_excludes_idle_and_includes_cruise_at_75c_plus() -> None:
+    """Slice 1: median_warm_ltft_pct excludes idle readings and includes >=25 mph cruise at >=75 C."""
+    cfg = load_app_config("config.example.yaml")
+    base = datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc)
+
+    # 3 trips separated by >3 min; each has idle at 82 C (LTFT 11.7%) and cruise at 77 C (LTFT 4.5%)
+    tel_healthy: list[TelemetryReading] = []
+    for trip_idx in range(3):
+        t_start = base + timedelta(minutes=20 * trip_idx)
+        for s in (0, 15, 30):
+            tel_healthy.append(
+                _reading(
+                    t_start + timedelta(seconds=s),
+                    speed_mph=0.0,
+                    engine_load_pct=22.0,
+                    coolant_temp_c=82.0,
+                    ltft_pct=11.7,
+                    run_time_sec=60 + s,
+                )
+            )
+        for s in (45, 60, 75):
+            tel_healthy.append(
+                _reading(
+                    t_start + timedelta(seconds=s),
+                    speed_mph=40.0,
+                    engine_load_pct=35.0,
+                    coolant_temp_c=77.0,
+                    ltft_pct=4.5,
+                    run_time_sec=60 + s,
+                )
+            )
+
+    trips_healthy = segment_trips_and_cycles(telemetry=tel_healthy, config=cfg)
+    assert len(trips_healthy) == 3
+    for tr in trips_healthy:
+        assert tr.median_warm_ltft_pct == pytest.approx(4.5)
+
+    anomalies_healthy = evaluate_vehicle_health(
+        recent_telemetry=tel_healthy,
+        recent_cycles=[c for tr in trips_healthy for c in tr.cycles],
+        recent_trips=trips_healthy,
+        alert_history={},
+        now=base + timedelta(hours=1),
+    )
+    assert not any(a.anomaly_key == "ltft_drift" for a in anomalies_healthy)
+
+    # 3 trips with genuine steady-cruise LTFT drift at 77 C (LTFT 11.5%)
+    tel_drift: list[TelemetryReading] = []
+    for trip_idx in range(3):
+        t_start = base + timedelta(hours=2, minutes=20 * trip_idx)
+        for s in (0, 15, 30):
+            tel_drift.append(
+                _reading(
+                    t_start + timedelta(seconds=s),
+                    speed_mph=40.0,
+                    engine_load_pct=35.0,
+                    coolant_temp_c=77.0,
+                    ltft_pct=11.5,
+                    run_time_sec=120 + s,
+                )
+            )
+
+    trips_drift = segment_trips_and_cycles(telemetry=tel_drift, config=cfg)
+    assert len(trips_drift) == 3
+    anomalies_drift = evaluate_vehicle_health(
+        recent_telemetry=tel_drift,
+        recent_cycles=[c for tr in trips_drift for c in tr.cycles],
+        recent_trips=trips_drift,
+        alert_history={},
+        now=base + timedelta(hours=3),
+    )
+    assert any(a.anomaly_key == "ltft_drift" for a in anomalies_drift)
+
+
+def test_slow_warmup_includes_15m_plateau_and_ambient_context() -> None:
+    """Slice 2: slow_warmup reports 15-min peak coolant and ambient/weather temp context."""
+    cfg = load_app_config("config.example.yaml")
+    base = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+
+    tel: list[TelemetryReading] = []
+    for cyc_idx in range(3):
+        t0 = base + timedelta(hours=cyc_idx)
+        # 0..16 min at 60s cadence (<= _CYCLE_GAP_SECONDS): starts at 30 C, hits 77 C at 8 min, stays 77 C through 15 min
+        # Include heat-soaked idle (0 mph, 28 C ambient) and moving (35 mph, 15 C ambient)
+        end_min = 18 if cyc_idx == 1 else 16
+        for m in range(0, end_min + 1):
+            sec = m * 60
+            if m == 0 or m == 16:
+                spd, amb = 0.0, 28.0
+            elif m > 16:
+                spd, amb = 0.0, 28.0
+            else:
+                spd, amb = 35.0, 15.0
+            if m == 0:
+                ect = 30.0
+            elif m < 8:
+                ect = 30.0 + (47.0 * m / 8.0)
+            elif m <= 16:
+                ect = 77.0
+            else:
+                # Cycle 2 climbs to 83 C at minute 18 (after the 15-min cutoff)
+                ect = 83.0 if m == 18 else 79.0
+            tel.append(
+                _reading(
+                    t0 + timedelta(seconds=sec),
+                    speed_mph=spd,
+                    coolant_temp_c=round(ect, 1),
+                    ambient_temp_c=amb,
+                    run_time_sec=sec,
+                )
+            )
+
+    trips = segment_trips_and_cycles(telemetry=tel, config=cfg)
+    cycles = [c for t in trips for c in t.cycles]
+    assert len(cycles) == 3
+    for cyc in cycles:
+        assert cyc.max_coolant_15m_c == pytest.approx(77.0)
+        assert cyc.ambient_temp_c == pytest.approx(15.0)
+    assert cycles[1].max_coolant_c == pytest.approx(83.0)
+
+    anomalies = evaluate_vehicle_health(
+        recent_telemetry=tel,
+        recent_cycles=cycles,
+        recent_trips=trips,
+        alert_history={},
+        now=base + timedelta(hours=3),
+    )
+    sw = [a for a in anomalies if a.anomaly_key == "slow_warmup"]
+    assert len(sw) == 1
+    assert sw[0].details["cycles_checked"] == 3
+    assert sw[0].details["peak_15m_coolant_c"] == [77.0, 77.0, 77.0]
+    assert sw[0].details["median_peak_15m_coolant_c"] == pytest.approx(77.0)
+    assert sw[0].details["ambient_temp_c"] == [15.0, 15.0, 15.0]
+    assert sw[0].details["median_ambient_temp_c"] == pytest.approx(15.0)
+    assert "77 °C" in sw[0].message
+    assert "15.0 °C" in sw[0].message
+
+    # weather_temp_c takes precedence over OBD ambient_temp_c when populated
+    cycles_wx = [c.model_copy(update={"weather_temp_c": 14.0}) for c in cycles]
+    anomalies_wx = evaluate_vehicle_health(
+        recent_telemetry=tel,
+        recent_cycles=cycles_wx,
+        recent_trips=trips,
+        alert_history={},
+        now=base + timedelta(hours=3),
+    )
+    sw_wx = [a for a in anomalies_wx if a.anomaly_key == "slow_warmup"]
+    assert len(sw_wx) == 1
+    assert sw_wx[0].details["ambient_temp_c"] == [14.0, 14.0, 14.0]
+    assert sw_wx[0].details["median_ambient_temp_c"] == pytest.approx(14.0)
+    assert "14.0 °C" in sw_wx[0].message

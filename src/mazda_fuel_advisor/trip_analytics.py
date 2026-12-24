@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import statistics
 from datetime import datetime, timedelta
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from mazda_fuel_advisor.config import AppConfig
 from mazda_fuel_advisor.models import (
@@ -31,6 +31,8 @@ _PERSONAL_STITCH_GAP_SECONDS = 180.0
 _CYCLE_GAP_SECONDS = 60.0
 _COLD_START_ECT_C = 60.0
 _WARM_ECT_C = 80.0
+_LTFT_MIN_ECT_C = 75.0
+_LTFT_MIN_SPEED_MPH = 25.0
 _RESTING_LOW_V = 11.8
 _CRANK_SAG_MAX_V = 11.5
 _CRANK_DROP_DELTA_V = 0.8
@@ -205,6 +207,20 @@ def _summarize_cycle(
     ect_vals = [p.coolant_temp_c for p in points if p.coolant_temp_c is not None]
     start_ect = ect_vals[0] if ect_vals else None
     end_ect = ect_vals[-1] if ect_vals else None
+    max_ect = max(ect_vals) if ect_vals else None
+    ect_15m_vals = [
+        p.coolant_temp_c
+        for p in points
+        if p.coolant_temp_c is not None and (p.timestamp - start).total_seconds() <= 900.0
+    ]
+    max_ect_15m = max(ect_15m_vals) if ect_15m_vals else None
+    moving_amb = [
+        p.ambient_temp_c
+        for p in points
+        if p.ambient_temp_c is not None and p.speed_mph >= 15.0
+    ]
+    amb_src = moving_amb or [p.ambient_temp_c for p in points if p.ambient_temp_c is not None]
+    ambient_temp_c = round(statistics.median(amb_src), 1) if amb_src else None
     is_cold = start_ect is not None and start_ect < _COLD_START_ECT_C
 
     warmup_sec: int | None = None
@@ -277,6 +293,9 @@ def _summarize_cycle(
         is_cold_start=is_cold,
         start_coolant_c=start_ect,
         end_coolant_c=end_ect,
+        max_coolant_c=max_ect,
+        max_coolant_15m_c=max_ect_15m,
+        ambient_temp_c=ambient_temp_c,
         warmup_seconds=warmup_sec,
         resting_voltage_v=resting_v,
         avg_charging_voltage_v=avg_charge_v,
@@ -404,7 +423,8 @@ def segment_trips_and_cycles(
                 if (
                     p.ltft_pct is not None
                     and p.coolant_temp_c is not None
-                    and p.coolant_temp_c >= _WARM_ECT_C
+                    and p.coolant_temp_c >= _LTFT_MIN_ECT_C
+                    and p.speed_mph >= _LTFT_MIN_SPEED_MPH
                     and 20.0 <= (p.engine_load_pct or 0.0) <= 50.0
                 ):
                     warm_ltfts.append(p.ltft_pct)
@@ -621,13 +641,49 @@ def evaluate_vehicle_health(
         if len(cold_long) == 3 and all(
             c.warmup_seconds is None or c.warmup_seconds > 900 for c in cold_long
         ):
+            peaks: list[float] = []
+            ambients: list[float] = []
+            for c in cold_long:
+                peak = (
+                    c.max_coolant_15m_c
+                    if c.max_coolant_15m_c is not None
+                    else (c.max_coolant_c if c.max_coolant_c is not None else c.end_coolant_c)
+                )
+                if peak is not None:
+                    peaks.append(peak)
+                amb = c.weather_temp_c if c.weather_temp_c is not None else c.ambient_temp_c
+                if amb is not None:
+                    ambients.append(amb)
+
+            details: dict[str, Any] = {"cycles_checked": 3}
+            med_peak: float | None = None
+            med_amb: float | None = None
+            if peaks:
+                med_peak = round(statistics.median(peaks), 1)
+                details["peak_15m_coolant_c"] = peaks
+                details["median_peak_15m_coolant_c"] = med_peak
+            if ambients:
+                med_amb = round(statistics.median(ambients), 1)
+                details["ambient_temp_c"] = ambients
+                details["median_ambient_temp_c"] = med_amb
+
+            msg = "Engine failed to reach 80 °C within 15 min across 3 consecutive cold-start cycles"
+            if med_peak is not None and med_amb is not None:
+                msg += f" (median 15-min peak {med_peak:.0f} °C at {med_amb:.1f} °C / {med_amb * 9.0 / 5.0 + 32.0:.0f} °F ambient)."
+            elif med_peak is not None:
+                msg += f" (median 15-min peak {med_peak:.0f} °C)."
+            elif med_amb is not None:
+                msg += f" (at {med_amb:.1f} °C / {med_amb * 9.0 / 5.0 + 32.0:.0f} °F ambient)."
+            else:
+                msg += "."
+
             anomalies.append(
                 HealthAnomaly(
                     anomaly_key="slow_warmup",
                     severity="warning",
                     title="Slow Thermostat Warmup Detected",
-                    message="Engine failed to reach 80 °C within 15 min across 3 consecutive cold-start cycles.",
-                    details={"cycles_checked": 3},
+                    message=msg,
+                    details=details,
                 )
             )
 

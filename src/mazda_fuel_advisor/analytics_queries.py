@@ -69,20 +69,35 @@ def _attach_cached_weather(
 ) -> list[TripSummary]:
     enriched: list[TripSummary] = []
     for t in trips:
+        enriched_cycles = []
+        for c in t.cycles:
+            c_hour_utc = c.start_utc.replace(minute=0, second=0, microsecond=0)
+            c_wx = store.get_cached_weather(c_hour_utc, station_or_grid)
+            if c_wx is None:
+                enriched_cycles.append(c)
+            else:
+                enriched_cycles.append(
+                    c.model_copy(
+                        update={
+                            "weather_temp_c": c_wx.temp_c,
+                            "weather_precip_mm": c_wx.precip_mm,
+                            "weather_wind_kph": c_wx.wind_kph,
+                        }
+                    )
+                )
+
         hour_utc = t.start_utc.replace(minute=0, second=0, microsecond=0)
         wx = store.get_cached_weather(hour_utc, station_or_grid)
-        if wx is None:
-            enriched.append(t)
-        else:
-            enriched.append(
-                t.model_copy(
-                    update={
-                        "weather_temp_c": wx.temp_c,
-                        "weather_precip_mm": wx.precip_mm,
-                        "weather_wind_kph": wx.wind_kph,
-                    }
-                )
+        updates: dict[str, Any] = {"cycles": enriched_cycles}
+        if wx is not None:
+            updates.update(
+                {
+                    "weather_temp_c": wx.temp_c,
+                    "weather_precip_mm": wx.precip_mm,
+                    "weather_wind_kph": wx.wind_kph,
+                }
             )
+        enriched.append(t.model_copy(update=updates))
     return enriched
 
 
@@ -345,6 +360,10 @@ def build_vehicle_health_report(
             {
                 "timestamp": c.start_utc.isoformat(),
                 "start_coolant_c": c.start_coolant_c,
+                "max_coolant_c": c.max_coolant_c,
+                "max_coolant_15m_c": c.max_coolant_15m_c,
+                "ambient_temp_c": c.ambient_temp_c,
+                "weather_temp_c": c.weather_temp_c,
                 "warmup_seconds": c.warmup_seconds,
             }
             for c in cycles

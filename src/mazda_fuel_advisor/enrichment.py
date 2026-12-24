@@ -232,20 +232,50 @@ async def enrich_trip(
                 descent_m += abs(dh)
         prev_elev = elev
 
-    hour_utc = ensure_utc(trip_start_utc).replace(minute=0, second=0, microsecond=0)
-    wx = store.get_cached_weather(hour_utc, station_or_grid)
-    wx_cache_hit = wx is not None
-    if wx is None and sorted_tel:
-        anchor = next((p for p in sorted_tel if not (p.lat == 0.0 and p.lon == 0.0)), None)
-        if anchor is not None:
+    primary_hour = ensure_utc(trip_start_utc).replace(minute=0, second=0, microsecond=0)
+    hour_anchors: dict[datetime, TelemetryReading] = {}
+    first_gps_anchor: TelemetryReading | None = None
+    for pt in sorted_tel:
+        if pt.lat == 0.0 and pt.lon == 0.0:
+            continue
+        if first_gps_anchor is None:
+            first_gps_anchor = pt
+        hr = pt.timestamp.replace(minute=0, second=0, microsecond=0)
+        hour_anchors.setdefault(hr, pt)
+
+    if first_gps_anchor is not None and primary_hour not in hour_anchors:
+        hour_anchors[primary_hour] = first_gps_anchor
+
+    wx: WeatherObservation | None = None
+    wx_cache_hit = False
+    wx_fetched = 0
+    wx_cache_hits = 0
+
+    if not hour_anchors:
+        wx = store.get_cached_weather(primary_hour, station_or_grid)
+        wx_cache_hit = wx is not None
+        if wx_cache_hit:
+            wx_cache_hits = 1
+    else:
+        for hr, anchor in sorted(hour_anchors.items()):
+            cached_wx = store.get_cached_weather(hr, station_or_grid)
+            if cached_wx is not None:
+                wx_cache_hits += 1
+                if hr == primary_hour:
+                    wx = cached_wx
+                    wx_cache_hit = True
+                continue
             try:
-                wx = await weather_provider.get_hourly_weather(
-                    hour_utc, anchor.lat, anchor.lon, station_or_grid
+                fetched_wx = await weather_provider.get_hourly_weather(
+                    hr, anchor.lat, anchor.lon, station_or_grid
                 )
             except Exception:
-                wx = None
-            if wx is not None:
-                store.upsert_cached_weather(wx)
+                fetched_wx = None
+            if fetched_wx is not None:
+                store.upsert_cached_weather(fetched_wx)
+                wx_fetched += 1
+                if hr == primary_hour:
+                    wx = fetched_wx
 
     return TripEnrichmentResult(
         trip_start_utc=ensure_utc(trip_start_utc),
@@ -256,6 +286,8 @@ async def enrich_trip(
         climb_meters=round(climb_m, 2),
         descent_meters=round(descent_m, 2),
         weather_cache_hit=wx_cache_hit,
+        weather_hours_fetched=wx_fetched,
+        weather_hours_cache_hits=wx_cache_hits,
         weather=wx,
     )
 
