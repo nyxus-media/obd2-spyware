@@ -65,7 +65,7 @@ def main() -> None:
             since_date=config.vehicle.mpg_since_date,
             safety_factor=config.vehicle.mpg_safety_factor,
         )
-        total_rows = store._conn.execute("SELECT COUNT(*) FROM refuels").fetchone()[0]
+        total_rows = store.count_refuels()
 
         first_dt = events[0].timestamp.date().isoformat() if events else "N/A"
         last_dt = events[-1].timestamp.date().isoformat() if events else "N/A"

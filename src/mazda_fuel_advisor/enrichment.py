@@ -76,7 +76,9 @@ class OpenMeteoNwsWeatherAdapter:
         self._user_agent = user_agent
         self._http_client = http_client
 
-    async def _fetch_nws_latest(self, hour_utc: datetime) -> WeatherObservation | None:
+    async def _fetch_nws_latest(
+        self, hour_utc: datetime, station_or_grid: str
+    ) -> WeatherObservation | None:
         url = f"https://api.weather.gov/stations/{self._nws_station}/observations/latest"
         headers = {"User-Agent": self._user_agent, "Accept": "application/geo+json"}
         if self._http_client is not None:
@@ -92,7 +94,7 @@ class OpenMeteoNwsWeatherAdapter:
         precip_m = (props.get("precipitationLastHour") or {}).get("value")
         return WeatherObservation(
             hour_utc=hour_utc,
-            station_or_grid=self._nws_station,
+            station_or_grid=station_or_grid,
             temp_c=float(temp_c) if temp_c is not None else None,
             precip_mm=float(precip_m) * 1000.0 if precip_m is not None else 0.0,
             wind_kph=float(wind_mps) * 3.6 if wind_mps is not None else None,
@@ -100,21 +102,16 @@ class OpenMeteoNwsWeatherAdapter:
             source=f"nws_{self._nws_station.lower()}",
         )
 
-    async def get_hourly_weather(
-        self, hour_utc: datetime, lat: float, lon: float, station_or_grid: str
+    async def _fetch_open_meteo_hour(
+        self,
+        base_url: str,
+        hour: datetime,
+        lat: float,
+        lon: float,
+        station_or_grid: str,
+        source: str,
     ) -> WeatherObservation | None:
-        hour = ensure_utc(hour_utc).replace(minute=0, second=0, microsecond=0)
-        now_utc = datetime.now(timezone.utc)
-        if self._nws_station and (now_utc - hour) <= timedelta(hours=2):
-            try:
-                obs = await self._fetch_nws_latest(hour)
-                if obs is not None and obs.temp_c is not None:
-                    return obs
-            except Exception:
-                pass
-
         day_str = hour.date().isoformat()
-        url = "https://archive-api.open-meteo.com/v1/archive"
         params = {
             "latitude": f"{lat:.4f}",
             "longitude": f"{lon:.4f}",
@@ -124,10 +121,10 @@ class OpenMeteoNwsWeatherAdapter:
             "timezone": "UTC",
         }
         if self._http_client is not None:
-            resp = await self._http_client.get(url, params=params, timeout=8.0)
+            resp = await self._http_client.get(base_url, params=params, timeout=8.0)
         else:
             async with httpx.AsyncClient(timeout=8.0) as client:
-                resp = await client.get(url, params=params)
+                resp = await client.get(base_url, params=params)
         resp.raise_for_status()
         hourly = resp.json().get("hourly") or {}
         times: list[str] = hourly.get("time") or []
@@ -149,8 +146,58 @@ class OpenMeteoNwsWeatherAdapter:
             precip_mm=_at("precipitation"),
             wind_kph=_at("windspeed_10m"),
             wind_dir_deg=_at("winddirection_10m"),
-            source="open_meteo",
+            source=source,
         )
+
+    async def get_hourly_weather(
+        self, hour_utc: datetime, lat: float, lon: float, station_or_grid: str
+    ) -> WeatherObservation | None:
+        hour = ensure_utc(hour_utc).replace(minute=0, second=0, microsecond=0)
+        now_utc = datetime.now(timezone.utc)
+        if self._nws_station and (now_utc - hour) <= timedelta(hours=2):
+            try:
+                obs = await self._fetch_nws_latest(hour, station_or_grid)
+                if obs is not None and obs.temp_c is not None:
+                    return obs
+            except Exception:
+                pass
+
+        is_recent = (now_utc - hour) <= timedelta(days=7)
+        archive_obs: WeatherObservation | None = None
+        try:
+            archive_obs = await self._fetch_open_meteo_hour(
+                "https://archive-api.open-meteo.com/v1/archive",
+                hour,
+                lat,
+                lon,
+                station_or_grid,
+                source="open_meteo",
+            )
+        except Exception:
+            if not is_recent:
+                raise
+            archive_obs = None
+
+        if archive_obs is not None and archive_obs.temp_c is not None:
+            return archive_obs
+
+        if is_recent:
+            try:
+                forecast_obs = await self._fetch_open_meteo_hour(
+                    "https://api.open-meteo.com/v1/forecast",
+                    hour,
+                    lat,
+                    lon,
+                    station_or_grid,
+                    source="open_meteo_forecast",
+                )
+                if forecast_obs is not None and forecast_obs.temp_c is not None:
+                    return forecast_obs
+                return forecast_obs or archive_obs
+            except Exception:
+                return archive_obs
+
+        return archive_obs
 
 
 async def enrich_trip(
@@ -300,6 +347,7 @@ async def enrich_recent_trips(
     weather_provider: WeatherProvider | None = None,
     home_geofence: tuple[float, float, float] | None = None,
     as_of: datetime | None = None,
+    nws_station: str = "",
 ) -> list[TripEnrichmentResult]:
     """Enrich all recent GPS-tagged trips with cached USGS 3DEP elevation and weather."""
     now_utc = ensure_utc(as_of or datetime.now(timezone.utc))
@@ -336,7 +384,10 @@ async def enrich_recent_trips(
 
     async with httpx.AsyncClient(timeout=8.0) as client:
         elev_adapter = elevation_provider or UsgsEpqsElevationAdapter(http_client=client)
-        wx_adapter = weather_provider or OpenMeteoNwsWeatherAdapter(http_client=client)
+        wx_adapter = weather_provider or OpenMeteoNwsWeatherAdapter(
+            nws_station=nws_station,
+            http_client=client,
+        )
         for t in trips:
             pts = [p for p in telemetry if t.start_utc <= p.timestamp <= t.end_utc]
             if any(not (p.lat == 0.0 and p.lon == 0.0) for p in pts):

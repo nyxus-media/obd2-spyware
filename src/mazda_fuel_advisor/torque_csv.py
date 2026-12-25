@@ -242,19 +242,21 @@ def import_torque_csv(
                 "odometer": _find_col(headers, "odometer"),
                 "voltage": _find_col(headers, "voltage"),
             }
+            batch_readings: list[TelemetryReading] = []
             for row in reader:
                 rows_parsed += 1
                 reading = _parse_csv_row(row, col_map, local_tz=local_tz)
                 if reading is None:
                     skipped_invalid += 1
                     continue
-                status = store.upsert_telemetry_dedup(reading, staleness_ignored=False)
-                if status == "inserted":
-                    inserted += 1
-                elif status == "updated":
-                    updated += 1
-                else:
-                    skipped_duplicate += 1
+                batch_readings.append(reading)
+            if batch_readings:
+                ins, upd, skip = store.upsert_telemetry_batch(
+                    batch_readings, staleness_ignored=False
+                )
+                inserted += ins
+                updated += upd
+                skipped_duplicate += skip
 
     return TorqueCsvImportResult(
         files_scanned=len(paths),

@@ -45,6 +45,7 @@ fun HealthSettingsScreen(
     onTogglePassiveOfferCapture: (Boolean) -> Unit = {},
     onToggleMirrorNtfy: (Boolean) -> Unit = {},
     onToggleMirrorNtfyOnlyInCar: (Boolean) -> Unit = {},
+    onToggleOfferScreenWatcher: () -> Unit = {},
     onSendTestAaBanner: () -> Unit = {},
 ) {
     val ctx = LocalContext.current
@@ -158,12 +159,12 @@ fun HealthSettingsScreen(
             }
         }
 
-        // Offer Advisor & Android Auto (Shadow Mode)
+        // Offer Advisor & Android Auto
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Offer Advisor & Android Auto (Shadow Mode)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text("Offer Advisor & Android Auto", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Text(
-                    "Staging Hub: Central Park (38.3016, -77.5096) • 1.5 mi free radius • $1.00/mi floor • $1.50/mi target",
+                    "Staging Hub: Central Park (38.3016, -77.5096) • 1.5 mi free radius • $0.75/mi floor • $1.15/mi target",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Row(
@@ -207,6 +208,22 @@ fun HealthSettingsScreen(
                     Text("Enable Offer Capture Accessibility")
                 }
                 Button(
+                    onClick = onToggleOfferScreenWatcher,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        if (state.offerScreenWatcherActive) {
+                            "Stop Offer Screen Watcher"
+                        } else {
+                            "Start Offer Screen Watcher (OCR)"
+                        },
+                    )
+                }
+                Text(
+                    "Reads live offer cards on-device via ML Kit OCR and posts Central Park $/mi Android Auto banners.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                OutlinedButton(
                     onClick = onSendTestAaBanner,
                     modifier = Modifier.fillMaxWidth(),
                 ) {

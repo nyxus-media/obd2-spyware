@@ -253,8 +253,20 @@ class GooglePlacesStationAdapter:
             price_ttl_minutes=self._config.cache.price_ttl_minutes,
             station_ttl_days=self._config.cache.station_ttl_days,
         )
-        has_fresh_prices = any(c.price_per_gal is not None for c in cached)
-        if cached and has_fresh_prices and not force_refresh:
+        if lat == 0.0 and lon == 0.0:
+            return self._merge_with_pinned(cached)
+
+        local_radius_miles = max(
+            self._config.corridor.lookahead_miles,
+            self._config.corridor.stationary_radius_miles,
+        )
+        nearby_cached = [
+            c
+            for c in cached
+            if haversine_miles(lat, lon, c.lat, c.lon) <= local_radius_miles
+        ]
+        has_fresh_local_prices = any(c.price_per_gal is not None for c in nearby_cached)
+        if nearby_cached and has_fresh_local_prices and not force_refresh:
             return self._merge_with_pinned(cached)
 
         if not self._api_key:
@@ -263,7 +275,10 @@ class GooglePlacesStationAdapter:
         fetched = await self._fetch_from_places(lat, lon, now_utc)
         if fetched:
             self._store.upsert_cached_stations(fetched, now=now_utc)
-            return self._merge_with_pinned(fetched)
+            by_id: dict[str, StationCandidate] = {c.place_id: c for c in cached}
+            for st in fetched:
+                by_id[st.place_id] = st
+            return self._merge_with_pinned(list(by_id.values()))
         return self._merge_with_pinned(cached)
 
     def _merge_with_pinned(

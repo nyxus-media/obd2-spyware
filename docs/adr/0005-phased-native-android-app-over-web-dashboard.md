@@ -13,7 +13,7 @@ We decided to build a native Kotlin + Jetpack Compose Android app on the user's 
 
 ### Addendum (2026-12-11)
 
-Google Play blocked Torque Pro on the user's Pixel 10 Pro (Android 16) due to Torque's legacy `targetSdk`. We accelerated Phase 2 into a side-by-side Android app copy in `android-v2/` (`com.mazdafuel.advisor.v2`, `"Mazda Fuel v2 (OBD)"`) with direct `vLinker FD` Bluetooth Classic SPP polling, built-in Mazda3 PID probing, and offline safety alerts—leaving `android/` (`com.mazdafuel.advisor`) untouched as a working fallback and using **Car Scanner ELM OBD2** as an optional free second-opinion scanner.
+Google Play blocked Torque Pro on the user's Pixel 10 Pro (Android 16) due to Torque's legacy `targetSdk`. We accelerated Phase 2 into a side-by-side Android app copy in `android-v2/` (initially `com.mazdafuel.advisor.v2`, later renamed to `com.obd2spyware.app`, `"obd2 spyware"`) with direct `vLinker FD` Bluetooth Classic SPP polling, built-in Mazda3 PID probing, and offline safety alerts, leaving `android/` (`com.mazdafuel.advisor`) untouched as a working fallback and using **Car Scanner ELM OBD2** as an optional free second-opinion scanner.
 
 ## Considered Options
 

@@ -17,7 +17,10 @@ from mazda_fuel_advisor.earnings_analytics import (
     compute_dynamic_hourly_time_value,
     compute_weekly_earnings_report,
 )
-from mazda_fuel_advisor.earnings_pdf import parse_uber_statement_pdf
+from mazda_fuel_advisor.earnings_pdf import (
+    parse_uber_statement_pdf,
+    uber_week_start_local,
+)
 from mazda_fuel_advisor.models import (
     EarningsImportBatchResult,
     EarningsImportFileResult,
@@ -370,9 +373,7 @@ def log_shift_mileage(
     parsed_date = date.fromisoformat(shift_date_local)
     tz = ZoneInfo(config.vehicle.timezone)
     local_noon = datetime(parsed_date.year, parsed_date.month, parsed_date.day, 12, 0, tzinfo=tz)
-    shifted = local_noon - timedelta(hours=4)
-    monday = shifted.date() - timedelta(days=shifted.weekday())
-    week_start_utc = datetime(monday.year, monday.month, monday.day, 4, 0, tzinfo=tz).astimezone(timezone.utc)
+    week_start_utc = uber_week_start_local(local_noon, tz).astimezone(timezone.utc)
 
     status = store.upsert_manual_shift_mileage(
         ManualShiftMileage(
@@ -456,6 +457,7 @@ def cli_main(argv: Sequence[str] | None = None) -> None:
             spreadsheet_id=settings.google_sheets_spreadsheet_id,
             credentials_path=settings.google_sheets_credentials_path,
             worksheet_name=config.earnings.sheets_worksheet_name,
+            tz_name=config.vehicle.timezone,
         )
         if not args.no_sheets
         and settings.google_sheets_spreadsheet_id
@@ -540,6 +542,7 @@ def cli_log_miles_main(argv: Sequence[str] | None = None) -> None:
             spreadsheet_id=settings.google_sheets_spreadsheet_id,
             credentials_path=settings.google_sheets_credentials_path,
             worksheet_name=config.earnings.sheets_worksheet_name,
+            tz_name=config.vehicle.timezone,
         )
         if not args.no_sheets
         and settings.google_sheets_spreadsheet_id

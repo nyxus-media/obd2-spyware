@@ -67,11 +67,14 @@ def _parse_period_dt(raw: str, tz: ZoneInfo) -> datetime:
     return datetime(year, month, day, hour, minute, tzinfo=tz)
 
 
-def _uber_week_start_local(period_start_local: datetime, tz: ZoneInfo) -> datetime:
+def uber_week_start_local(period_start_local: datetime, tz: ZoneInfo) -> datetime:
     """Normalize any timestamp inside an Uber week to Monday 04:00 AM local time."""
     shifted = period_start_local - timedelta(hours=4)
     monday_date = shifted.date() - timedelta(days=shifted.weekday())
     return datetime(monday_date.year, monday_date.month, monday_date.day, 4, 0, tzinfo=tz)
+
+
+_uber_week_start_local = uber_week_start_local
 
 
 def _extract_labeled_amount(text: str, label_pattern: str) -> float | None:

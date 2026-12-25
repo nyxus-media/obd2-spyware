@@ -721,3 +721,6 @@ class OfferEvaluation(BaseModel):
     effective_usd_per_mile: float
     verdict: str  # SKIP | BORDERLINE | TAKE
     banner_text: str
+    strategy: str | None = None
+    recommended_hub: str | None = None
+    minutes_left_in_shift: int | None = None

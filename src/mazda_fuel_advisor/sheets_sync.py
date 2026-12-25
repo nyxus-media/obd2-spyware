@@ -151,10 +151,12 @@ class GoogleSheetsWeeklyEarningsSync:
         spreadsheet_id: str,
         credentials_path: str,
         worksheet_name: str = "Uber Eats",
+        tz_name: str = "America/New_York",
     ) -> None:
         self._spreadsheet_id = spreadsheet_id
         self._credentials_path = credentials_path
         self._worksheet_name = worksheet_name
+        self._tz_name = tz_name
 
     def sync_weekly_report(self, report: WeeklyEarningsReport) -> bool:
         if not self._spreadsheet_id or not self._credentials_path:
@@ -178,7 +180,12 @@ class GoogleSheetsWeeklyEarningsSync:
             if report.tax_deductible_miles is not None
             else ""
         )
-        week_end_local = report.period_end_utc.date().isoformat()
+        week_end_local = (
+            ensure_utc(report.period_end_utc)
+            .astimezone(ZoneInfo(self._tz_name))
+            .date()
+            .isoformat()
+        )
         row_values = [
             report.week_start_local,
             week_end_local,
@@ -683,17 +690,93 @@ class GoogleSheetsObdTelemetrySync:
         }
 
 
-def cli_sync_obd_main(argv: list[str] | None = None) -> int:
+def sync_obd_sheets_from_store(
+    *,
+    store: Any,
+    config: Any,
+    obd_sync: ObdTelemetrySheetsSyncAdapter,
+    days: int = 90,
+    home_geofence: tuple[float, float, float] | None = None,
+    as_of: datetime | None = None,
+) -> dict[str, Any]:
+    """Compute OBD overview, trips, efficiency, and health payloads and sync to Google Sheets."""
     from mazda_fuel_advisor.analytics_queries import (
         build_efficiency_breakdown,
         build_overview_payload,
         build_trips_report,
         build_vehicle_health_report,
-        resolve_home_geofence,
     )
+
+    now_utc = ensure_utc(as_of) if as_of is not None else datetime.now(timezone.utc)
+    overview = build_overview_payload(
+        store=store, config=config, home_geofence=home_geofence, as_of=now_utc
+    )
+    trips_rep = build_trips_report(
+        store=store, config=config, days=days, home_geofence=home_geofence, as_of=now_utc
+    )
+    efficiency = build_efficiency_breakdown(
+        store=store,
+        config=config,
+        days=min(days, 30),
+        home_geofence=home_geofence,
+        as_of=now_utc,
+    )
+    health = build_vehicle_health_report(
+        store=store, config=config, days=min(days, 30), as_of=now_utc
+    )
+    return obd_sync.sync_obd_views(
+        overview=overview,
+        trips_report=trips_rep,
+        efficiency=efficiency,
+        health=health,
+        tz_name=config.vehicle.timezone,
+    )
+
+
+async def enrich_and_sync_obd_sheets(
+    *,
+    store: Any,
+    config: Any,
+    obd_sync: ObdTelemetrySheetsSyncAdapter,
+    days: int = 90,
+    enrich: bool = True,
+    home_geofence: tuple[float, float, float] | None = None,
+    as_of: datetime | None = None,
+    elevation_provider: Any | None = None,
+    weather_provider: Any | None = None,
+    nws_station: str = "",
+) -> tuple[dict[str, Any], list[Any]]:
+    """Optionally enrich recent GPS trips (USGS 3DEP + Open-Meteo/NWS) and sync OBD views."""
+    from mazda_fuel_advisor.enrichment import enrich_recent_trips
+
+    now_utc = ensure_utc(as_of) if as_of is not None else datetime.now(timezone.utc)
+    enrichment_results: list[Any] = []
+    if enrich:
+        enrichment_results = await enrich_recent_trips(
+            store=store,
+            config=config,
+            days=min(days, 30),
+            elevation_provider=elevation_provider,
+            weather_provider=weather_provider,
+            home_geofence=home_geofence,
+            as_of=now_utc,
+            nws_station=nws_station,
+        )
+    sync_res = sync_obd_sheets_from_store(
+        store=store,
+        config=config,
+        obd_sync=obd_sync,
+        days=days,
+        home_geofence=home_geofence,
+        as_of=now_utc,
+    )
+    return sync_res, enrichment_results
+
+
+def cli_sync_obd_main(argv: list[str] | None = None) -> int:
+    from mazda_fuel_advisor.analytics_queries import resolve_home_geofence
     from mazda_fuel_advisor.config import RuntimeSettings, load_app_config
     from mazda_fuel_advisor.db import FuelAdvisorStore
-    from mazda_fuel_advisor.enrichment import enrich_recent_trips
 
     parser = argparse.ArgumentParser(description="Sync OBD trips & dashboard to Google Sheets.")
     parser.add_argument("--days", type=int, default=90, help="Lookback window in days.")
@@ -709,34 +792,26 @@ def cli_sync_obd_main(argv: list[str] | None = None) -> int:
             return 1
         now_utc = datetime.now(timezone.utc)
         home_gf = resolve_home_geofence(settings)
-        if not args.no_enrich:
-            enr = asyncio.run(
-                enrich_recent_trips(
-                    store=store,
-                    config=config,
-                    days=min(args.days, 30),
-                    home_geofence=home_gf,
-                    as_of=now_utc,
-                )
-            )
-            fetched_tot = sum(r.elevation_fetched for r in enr)
-            hits_tot = sum(r.elevation_cache_hits for r in enr)
-            print(f"Enriched {len(enr)} GPS trip(s): elev_fetched={fetched_tot}, cache_hits={hits_tot}")
-        overview = build_overview_payload(store, config, home_geofence=home_gf, as_of=now_utc)
-        trips_rep = build_trips_report(store, config, days=args.days, home_geofence=home_gf, as_of=now_utc)
-        efficiency = build_efficiency_breakdown(store, config, days=min(args.days, 30), home_geofence=home_gf, as_of=now_utc)
-        health = build_vehicle_health_report(store, config, days=min(args.days, 30), as_of=now_utc)
         adapter = GoogleSheetsObdTelemetrySync(
             spreadsheet_id=settings.google_sheets_spreadsheet_id,
             credentials_path=settings.google_sheets_credentials_path,
         )
-        res = adapter.sync_obd_views(
-            overview=overview,
-            trips_report=trips_rep,
-            efficiency=efficiency,
-            health=health,
-            tz_name=config.vehicle.timezone,
+        res, enr = asyncio.run(
+            enrich_and_sync_obd_sheets(
+                store=store,
+                config=config,
+                obd_sync=adapter,
+                days=args.days,
+                enrich=not args.no_enrich,
+                home_geofence=home_gf,
+                as_of=now_utc,
+                nws_station=settings.nws_station,
+            )
         )
+        if not args.no_enrich:
+            fetched_tot = sum(r.elevation_fetched for r in enr)
+            hits_tot = sum(r.elevation_cache_hits for r in enr)
+            print(f"Enriched {len(enr)} GPS trip(s): elev_fetched={fetched_tot}, cache_hits={hits_tot}")
         print(
             f"Synced OBD views to Google Sheets: trips_synced={res['trips_synced']}, "
             f"tabs=[{res['dashboard_tab']}, {res['trips_tab']}], url={res['spreadsheet_url']}"
@@ -1496,12 +1571,24 @@ def build_vehicle_health_rows(
     ]
     if anomalies:
         for a in anomalies:
+            details = a.get("details") if isinstance(a.get("details"), dict) else {}
+            occ_count = a.get("occurrence_count")
+            if occ_count is None:
+                if details.get("affected_cycles") is not None:
+                    occ_count = details["affected_cycles"]
+                elif details.get("cycles_checked") is not None:
+                    occ_count = details["cycles_checked"]
+                elif isinstance(details.get("ltft_values"), list) and details["ltft_values"]:
+                    occ_count = len(details["ltft_values"])
+                else:
+                    occ_count = 1
+            summary_text = a.get("message") or a.get("detail") or ""
             rows.append(
                 [
                     a.get("title", ""),
                     a.get("severity", ""),
-                    a.get("occurrence_count", 1),
-                    a.get("detail", ""),
+                    occ_count,
+                    summary_text,
                 ]
             )
     else:

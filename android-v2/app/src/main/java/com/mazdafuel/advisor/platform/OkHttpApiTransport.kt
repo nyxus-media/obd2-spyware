@@ -4,10 +4,13 @@ import com.mazdafuel.advisor.core.ApiTransport
 import com.mazdafuel.advisor.core.BatchAck
 import com.mazdafuel.advisor.core.EfficiencyResponse
 import com.mazdafuel.advisor.core.HealthResponse
+import com.mazdafuel.advisor.core.OfferEvalRequestDto
+import com.mazdafuel.advisor.core.OfferEvalResult
 import com.mazdafuel.advisor.core.OverviewResponse
 import com.mazdafuel.advisor.core.RefuelEntryRequestDto
 import com.mazdafuel.advisor.core.RefuelEntryResponseDto
 import com.mazdafuel.advisor.core.RefuelSummaryResponseDto
+import com.mazdafuel.advisor.core.RemoteOfferEvaluator
 import com.mazdafuel.advisor.core.SheetPreviewResponse
 import com.mazdafuel.advisor.core.SheetSyncResponse
 import com.mazdafuel.advisor.core.SyncBatchBuilder
@@ -22,6 +25,7 @@ import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
@@ -33,11 +37,17 @@ import okio.BufferedSink
 
 class OkHttpApiTransport(
     private val settings: AppSettingsStore,
-) : ApiTransport {
+) : ApiTransport, RemoteOfferEvaluator {
     private val client = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    private val offerEvalClient = client.newBuilder()
+        .connectTimeout(1500, TimeUnit.MILLISECONDS)
+        .readTimeout(1500, TimeUnit.MILLISECONDS)
+        .writeTimeout(1500, TimeUnit.MILLISECONDS)
         .build()
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -236,4 +246,26 @@ class OkHttpApiTransport(
 
     override suspend fun getRefuelSummary(): Result<RefuelSummaryResponseDto> =
         getJson("/api/v1/refuels/summary")
+
+    override suspend fun evaluate(request: OfferEvalRequestDto): OfferEvalResult? =
+        withContext(Dispatchers.IO) {
+            val base = baseUrl()
+            val key = settings.apiKey.trim()
+            if (base.isEmpty() || key.isEmpty()) return@withContext null
+
+            val payload = json.encodeToString(request)
+            val req = Request.Builder()
+                .url("$base/api/v1/offers/evaluate")
+                .header("X-API-Key", key)
+                .post(payload.toRequestBody(jsonMedia))
+                .build()
+
+            runCatching {
+                offerEvalClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    val body = resp.body?.string() ?: return@use null
+                    json.decodeFromString<OfferEvalResult>(body)
+                }
+            }.getOrNull()
+        }
 }

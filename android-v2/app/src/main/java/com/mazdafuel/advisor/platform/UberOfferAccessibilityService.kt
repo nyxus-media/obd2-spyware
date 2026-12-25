@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.os.Build
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.mazdafuel.advisor.core.OfferCaptureDto
 import com.mazdafuel.advisor.core.OfferTextParser
 import java.time.Instant
@@ -12,44 +13,77 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
- * Strictly read-only AccessibilityService that captures Uber Driver / Android Auto offer UI trees
- * for offline parser verification in shadow mode. Never invokes clicks or gestures.
+ * Strictly read-only AccessibilityService that captures Uber Driver offer UI trees
+ * (including overlay windows via TYPE_WINDOWS_CHANGED) for offline parser verification.
+ * Never invokes clicks or gestures.
  */
 class UberOfferAccessibilityService : AccessibilityService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var lastSignature: String? = null
-    private var lastCapturedAtMs: Long = 0L
+    private val recentSignatures = LinkedHashMap<String, Long>()
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         event ?: return
         val settings = AppSettingsStore(applicationContext)
         if (!settings.passiveOfferCaptureEnabled) return
 
-        val eventPkg = event.packageName?.toString() ?: return
-        if (eventPkg !in TARGET_PACKAGES) return
+        val eventType = event.eventType
+        val eventPkg = event.packageName?.toString()
+        if (eventType != AccessibilityEvent.TYPE_WINDOWS_CHANGED && eventPkg != UBER_DRIVER_PACKAGE) {
+            return
+        }
 
         val (snapshots, seenDisplays) = collectWindowSnapshots(fallbackPkg = eventPkg)
         if (snapshots.isEmpty()) return
 
         val nowMs = System.currentTimeMillis()
         val store = RoomPendingSyncStore(AppDatabase.getInstance(applicationContext))
-        val displaysJson = if (seenDisplays.isEmpty()) null else "{\"displays\":[${seenDisplays.joinToString(",")}]}"
+
+        val countsByDisplay = snapshots.groupingBy { it.displayId }.eachCount()
+        val minLayerByDisplay = snapshots.groupBy { it.displayId }
+            .mapValues { (_, list) -> list.minOf { it.windowLayer } }
 
         for (snap in snapshots) {
-            if (snap.texts.isEmpty()) continue
-            val isSecondaryOrGearhead = snap.packageName == GEARHEAD_PACKAGE || snap.displayId != 0
-            if (!isSecondaryOrGearhead && !OfferTextParser.looksLikeOffer(snap.texts)) {
-                continue
+            val uberWinCount = countsByDisplay[snap.displayId] ?: 1
+            val minLayer = minLayerByDisplay[snap.displayId] ?: snap.windowLayer
+            val isOverlayWindow = snap.windowType != AccessibilityWindowInfo.TYPE_APPLICATION ||
+                (uberWinCount > 1 && snap.windowLayer > minLayer)
+
+            if (isOverlayWindow) {
+                if (snap.texts.isEmpty() && snap.nodeIds.isEmpty()) continue
+            } else {
+                if (snap.texts.isEmpty() || !OfferTextParser.looksLikeOffer(snap.texts)) {
+                    continue
+                }
             }
 
-            val signature = "${snap.packageName}|${snap.displayId}|${snap.texts.joinToString("|")}"
-            if (signature == lastSignature && (nowMs - lastCapturedAtMs) < DEDUP_WINDOW_MS) {
+            val signature = "${snap.packageName}|${snap.displayId}|${snap.windowType}|${snap.windowLayer}|${snap.texts.joinToString("|")}"
+            val lastSeen = recentSignatures[signature]
+            if (lastSeen != null && (nowMs - lastSeen) < DEDUP_WINDOW_MS) {
                 continue
             }
-            lastSignature = signature
-            lastCapturedAtMs = nowMs
+            recentSignatures[signature] = nowMs
+            if (recentSignatures.size > MAX_SIGNATURE_CACHE) {
+                val iter = recentSignatures.entries.iterator()
+                while (recentSignatures.size > MAX_SIGNATURE_CACHE && iter.hasNext()) {
+                    iter.next()
+                    iter.remove()
+                }
+            }
+
+            val extrasJson = JSONObject().apply {
+                if (seenDisplays.isNotEmpty()) {
+                    put("displays", JSONArray(seenDisplays.toList()))
+                }
+                put("winType", snap.windowType)
+                put("winLayer", snap.windowLayer)
+                snap.windowTitle?.let { put("winTitle", it) }
+                put("uberWinCount", uberWinCount)
+                put("eventType", eventType)
+            }.toString()
 
             val parsed = OfferTextParser.parse(snap.texts)
             val dto = OfferCaptureDto(
@@ -59,7 +93,7 @@ class UberOfferAccessibilityService : AccessibilityService() {
                 displayId = snap.displayId,
                 rawTextNodes = snap.texts.take(MAX_NODES),
                 rawNodeIds = snap.nodeIds.take(MAX_NODES),
-                extrasJson = displaysJson,
+                extrasJson = extrasJson,
                 parsedPayoutUsd = parsed.payoutUsd,
                 parsedOfferMiles = parsed.offerMiles,
                 parsedEstMinutes = parsed.estMinutes,
@@ -67,6 +101,10 @@ class UberOfferAccessibilityService : AccessibilityService() {
             )
             scope.launch {
                 store.enqueueOfferCapture(dto)
+                SyncWorker.enqueueWhenConnected(
+                    applicationContext,
+                    settings.wifiOnlyBatchSync,
+                )
             }
         }
     }
@@ -81,11 +119,21 @@ class UberOfferAccessibilityService : AccessibilityService() {
     private data class WindowSnapshot(
         val packageName: String,
         val displayId: Int,
+        val windowType: Int,
+        val windowLayer: Int,
+        val windowTitle: String?,
         val texts: List<String>,
         val nodeIds: List<String>,
     )
 
-    private fun collectWindowSnapshots(fallbackPkg: String): Pair<List<WindowSnapshot>, Set<Int>> {
+    private fun extractWindowTitle(win: AccessibilityWindowInfo): String? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            win.title?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.take(80)
+        } else {
+            null
+        }
+
+    private fun collectWindowSnapshots(fallbackPkg: String?): Pair<List<WindowSnapshot>, Set<Int>> {
         val out = mutableListOf<WindowSnapshot>()
         val seenDisplays = LinkedHashSet<Int>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -97,11 +145,21 @@ class UberOfferAccessibilityService : AccessibilityService() {
                 for (win in winList) {
                     val root = win.root ?: continue
                     val pkg = root.packageName?.toString() ?: continue
-                    if (pkg in TARGET_PACKAGES) {
+                    if (pkg == UBER_DRIVER_PACKAGE) {
                         val texts = LinkedHashSet<String>()
                         val ids = LinkedHashSet<String>()
                         traverseNode(root, texts, ids)
-                        out.add(WindowSnapshot(pkg, displayId, texts.toList(), ids.toList()))
+                        out.add(
+                            WindowSnapshot(
+                                packageName = pkg,
+                                displayId = displayId,
+                                windowType = win.type,
+                                windowLayer = win.layer,
+                                windowTitle = extractWindowTitle(win),
+                                texts = texts.toList(),
+                                nodeIds = ids.toList(),
+                            ),
+                        )
                     }
                 }
             }
@@ -110,11 +168,21 @@ class UberOfferAccessibilityService : AccessibilityService() {
             for (win in windows) {
                 val root = win.root ?: continue
                 val pkg = root.packageName?.toString() ?: continue
-                if (pkg in TARGET_PACKAGES) {
+                if (pkg == UBER_DRIVER_PACKAGE) {
                     val texts = LinkedHashSet<String>()
                     val ids = LinkedHashSet<String>()
                     traverseNode(root, texts, ids)
-                    out.add(WindowSnapshot(pkg, 0, texts.toList(), ids.toList()))
+                    out.add(
+                        WindowSnapshot(
+                            packageName = pkg,
+                            displayId = 0,
+                            windowType = win.type,
+                            windowLayer = win.layer,
+                            windowTitle = extractWindowTitle(win),
+                            texts = texts.toList(),
+                            nodeIds = ids.toList(),
+                        ),
+                    )
                 }
             }
         }
@@ -122,11 +190,21 @@ class UberOfferAccessibilityService : AccessibilityService() {
         if (out.isEmpty()) {
             val root = rootInActiveWindow
             val pkg = root?.packageName?.toString() ?: fallbackPkg
-            if (root != null && pkg in TARGET_PACKAGES) {
+            if (root != null && pkg == UBER_DRIVER_PACKAGE) {
                 val texts = LinkedHashSet<String>()
                 val ids = LinkedHashSet<String>()
                 traverseNode(root, texts, ids)
-                out.add(WindowSnapshot(pkg, 0, texts.toList(), ids.toList()))
+                out.add(
+                    WindowSnapshot(
+                        packageName = pkg,
+                        displayId = 0,
+                        windowType = AccessibilityWindowInfo.TYPE_APPLICATION,
+                        windowLayer = 0,
+                        windowTitle = null,
+                        texts = texts.toList(),
+                        nodeIds = ids.toList(),
+                    ),
+                )
             }
         }
         return out to seenDisplays
@@ -158,9 +236,8 @@ class UberOfferAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val UBER_DRIVER_PACKAGE = "com.ubercab.driver"
-        private const val GEARHEAD_PACKAGE = "com.google.android.projection.gearhead"
-        private val TARGET_PACKAGES = setOf(UBER_DRIVER_PACKAGE, GEARHEAD_PACKAGE)
         private const val DEDUP_WINDOW_MS = 2500L
+        private const val MAX_SIGNATURE_CACHE = 32
         private const val MAX_NODES = 150
     }
 }

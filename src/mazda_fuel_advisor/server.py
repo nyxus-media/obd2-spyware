@@ -15,14 +15,18 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from mazda_fuel_advisor.analytics_queries import (
+    _compute_trips_and_calibration,
     build_efficiency_breakdown,
     build_overview_payload,
     build_refuel_summary_payload,
     build_trip_detail,
     build_trips_report,
     build_vehicle_health_report,
+    record_and_sync_refuel,
     resolve_home_geofence,
 )
+from mazda_fuel_advisor.calendar_autostart import CachedCalendarShiftEndProvider
+from pathlib import Path
 from mazda_fuel_advisor.config import AppConfig, RuntimeSettings, load_app_config
 from mazda_fuel_advisor.db import FuelAdvisorStore
 from mazda_fuel_advisor.earnings_pipeline import resolve_hourly_time_value
@@ -43,6 +47,7 @@ from mazda_fuel_advisor.models import (
     TelemetryReading,
     ensure_utc,
 )
+from mazda_fuel_advisor.offer_advisor import evaluate_contextual_offer, query_nearby_area_stats
 from mazda_fuel_advisor.notifier import (
     Notifier,
     NtfyNotifier,
@@ -57,17 +62,18 @@ from mazda_fuel_advisor.sheets_sync import (
     NoOpRefuelSync,
     ObdTelemetrySheetsSyncAdapter,
     RefuelSyncAdapter,
+    enrich_and_sync_obd_sheets,
+    sync_obd_sheets_from_store,
 )
 from mazda_fuel_advisor.stations import (
     GooglePlacesStationAdapter,
     StationProvider,
     pinned_candidates,
     rank_gas_stops,
-    select_best_card,
 )
 from mazda_fuel_advisor.telemetry import evaluate_telemetry
 from mazda_fuel_advisor.timeline_import import import_timeline_json
-from mazda_fuel_advisor.trip_analytics import evaluate_vehicle_health
+from mazda_fuel_advisor.trip_analytics import evaluate_vehicle_health, segment_trips_and_cycles
 
 
 class CompanionBatchRequest(BaseModel):
@@ -200,6 +206,18 @@ def _parse_torque_params(
     )
 
 
+class OfferEvaluateRequest(BaseModel):
+    """Payload from the Android OCR watcher requesting a context-aware $/mi verdict."""
+
+    payout_usd: float = Field(gt=0.0)
+    offer_miles: float = Field(gt=0.0)
+    est_minutes: int | None = None
+    dropoff_lat: float | None = None
+    dropoff_lon: float | None = None
+    dropoff_hint: str | None = None
+    current_ar_pct: float | None = None
+
+
 def create_app(
     store: FuelAdvisorStore,
     station_provider: StationProvider,
@@ -212,6 +230,7 @@ def create_app(
     home_geofence: tuple[float, float, float] | None = None,
     obd_sheets_sync: ObdTelemetrySheetsSyncAdapter | None = None,
     refuel_sync: RefuelSyncAdapter | None = None,
+    shift_end_provider: Callable[[datetime], datetime | None] | None = None,
 ) -> FastAPI:
     """Create configured FastAPI application for telemetry ingestion."""
     app = FastAPI(title="obd2 spyware", version="0.3.0")
@@ -220,6 +239,47 @@ def create_app(
     wx_adapter: WeatherProvider = weather_provider or OpenMeteoNwsWeatherAdapter()
     obd_sync: ObdTelemetrySheetsSyncAdapter = obd_sheets_sync or NoOpObdTelemetrySheetsSync()
     refuel_sheet_sync: RefuelSyncAdapter = refuel_sync or NoOpRefuelSync()
+    last_deep_health_check_at: datetime | None = None
+
+    async def _check_and_notify_vehicle_health(
+        anchor_ts: datetime,
+        now_utc: datetime,
+        *,
+        force_deep: bool = False,
+    ) -> None:
+        nonlocal last_deep_health_check_at
+        recent_for_health = store.get_recent_telemetry(
+            since=anchor_ts - timedelta(minutes=15),
+            include_stale=False,
+        )
+        run_deep = (
+            force_deep
+            or last_deep_health_check_at is None
+            or abs((now_utc - last_deep_health_check_at).total_seconds()) >= 300.0
+        )
+        trips: list[Any] = []
+        cycles: list[Any] = []
+        if run_deep:
+            last_deep_health_check_at = now_utc
+            trips, _, _ = _compute_trips_and_calibration(
+                store, config, days=14, home_geofence=home_geofence, as_of=now_utc
+            )
+            cycles = [c for t in trips for c in t.cycles]
+
+        health_anomalies = evaluate_vehicle_health(
+            recent_telemetry=recent_for_health,
+            recent_cycles=cycles,
+            recent_trips=trips,
+            alert_history=store.get_health_alert_history(),
+            now=now_utc,
+        )
+        for anomaly in health_anomalies:
+            await notifier.send(build_health_notification(anomaly))
+            store.record_health_alert(
+                anomaly_key=anomaly.anomaly_key,
+                timestamp=now_utc,
+                details=anomaly.details,
+            )
 
     def verify_api_key(x_api_key: str | None = Header(default=None)) -> None:
         if not x_api_key or not secrets.compare_digest(x_api_key, api_key):
@@ -326,22 +386,25 @@ def create_app(
                     s for s in ranked if s.place_id == evaluation.opportunity_station_id
                 ] or ranked
             else:
-                candidates = await station_provider.get_candidates(
-                    reading.lat, reading.lon, now=now_utc
-                )
-                ranked = rank_gas_stops(
-                    lat=reading.lat,
-                    lon=reading.lon,
-                    bearing=reading.bearing,
-                    speed_mph=reading.speed_mph,
-                    fuel_pct=evaluation.smoothed_fuel_pct,
-                    mpg=effective_mpg,
-                    ytd_spend=ytd_spend,
-                    candidates=candidates,
-                    config=config,
-                    now=reading.timestamp,
-                    hourly_time_value_override=hourly_time_value,
-                )
+                if reading.lat == 0.0 and reading.lon == 0.0:
+                    ranked = []
+                else:
+                    candidates = await station_provider.get_candidates(
+                        reading.lat, reading.lon, now=now_utc
+                    )
+                    ranked = rank_gas_stops(
+                        lat=reading.lat,
+                        lon=reading.lon,
+                        bearing=reading.bearing,
+                        speed_mph=reading.speed_mph,
+                        fuel_pct=evaluation.smoothed_fuel_pct,
+                        mpg=effective_mpg,
+                        ytd_spend=ytd_spend,
+                        candidates=candidates,
+                        config=config,
+                        now=reading.timestamp,
+                        hourly_time_value_override=hourly_time_value,
+                    )
 
             payload = build_notification(evaluation, ranked, config)
             await notifier.send(payload)
@@ -357,24 +420,9 @@ def create_app(
             or reading.control_module_v is not None
             or reading.ltft_pct is not None
         ):
-            recent_for_health = store.get_recent_telemetry(
-                since=reading.timestamp - timedelta(minutes=15),
-                include_stale=False,
+            await _check_and_notify_vehicle_health(
+                reading.timestamp, now_utc, force_deep=False
             )
-            health_anomalies = evaluate_vehicle_health(
-                recent_telemetry=recent_for_health,
-                recent_cycles=(),
-                recent_trips=(),
-                alert_history=store.get_health_alert_history(),
-                now=now_utc,
-            )
-            for anomaly in health_anomalies:
-                await notifier.send(build_health_notification(anomaly))
-                store.record_health_alert(
-                    anomaly_key=anomaly.anomaly_key,
-                    timestamp=now_utc,
-                    details=anomaly.details,
-                )
 
         return {
             "accepted": True,
@@ -450,44 +498,60 @@ def create_app(
             "offers": [r.model_dump(mode="json") for r in rows],
         }
 
-    def _sync_obd_sheets(days: int = 90) -> dict[str, Any]:
+    @app.post("/api/v1/offers/evaluate", dependencies=[Depends(verify_api_key)])
+    async def evaluate_live_offer(req: OfferEvaluateRequest) -> dict[str, Any]:
         now_utc = ensure_utc(clock())
-        overview = build_overview_payload(
-            store=store, config=config, home_geofence=home_geofence, as_of=now_utc
+        shift_end_utc: datetime | None = None
+        if shift_end_provider is not None:
+            try:
+                shift_end_utc = shift_end_provider(now_utc)
+            except Exception:
+                shift_end_utc = None
+        area_stats = query_nearby_area_stats(
+            store, req.dropoff_lat, req.dropoff_lon, now_utc, config=config
         )
-        trips_rep = build_trips_report(
-            store=store, config=config, days=days, home_geofence=home_geofence, as_of=now_utc
+        home_lat = home_geofence[0] if home_geofence is not None else None
+        home_lon = home_geofence[1] if home_geofence is not None else None
+        evaluation = evaluate_contextual_offer(
+            payout_usd=req.payout_usd,
+            offer_miles=req.offer_miles,
+            dropoff_lat=req.dropoff_lat,
+            dropoff_lon=req.dropoff_lon,
+            config=config.offer_advisor,
+            now_utc=now_utc,
+            est_minutes=req.est_minutes,
+            shift_end_utc=shift_end_utc,
+            home_lat=home_lat,
+            home_lon=home_lon,
+            area_stats=area_stats,
+            current_ar_pct=req.current_ar_pct,
+            timezone_name=config.vehicle.timezone,
         )
-        efficiency = build_efficiency_breakdown(
+        return evaluation.model_dump(mode="json")
+
+    def _sync_obd_sheets(days: int = 90) -> dict[str, Any]:
+        return sync_obd_sheets_from_store(
             store=store,
             config=config,
-            days=min(days, 30),
+            obd_sync=obd_sync,
+            days=days,
             home_geofence=home_geofence,
-            as_of=now_utc,
-        )
-        health = build_vehicle_health_report(
-            store=store, config=config, days=min(days, 30), as_of=now_utc
-        )
-        return obd_sync.sync_obd_views(
-            overview=overview,
-            trips_report=trips_rep,
-            efficiency=efficiency,
-            health=health,
-            tz_name=config.vehicle.timezone,
+            as_of=ensure_utc(clock()),
         )
 
     async def _enrich_and_sync_sheets(days: int = 90, enrich: bool = True) -> dict[str, Any]:
-        if enrich:
-            await enrich_recent_trips(
-                store=store,
-                config=config,
-                days=min(days, 30),
-                elevation_provider=elev_adapter,
-                weather_provider=wx_adapter,
-                home_geofence=home_geofence,
-                as_of=ensure_utc(clock()),
-            )
-        return _sync_obd_sheets(days=days)
+        res, _ = await enrich_and_sync_obd_sheets(
+            store=store,
+            config=config,
+            obd_sync=obd_sync,
+            days=days,
+            enrich=enrich,
+            home_geofence=home_geofence,
+            as_of=ensure_utc(clock()),
+            elevation_provider=elev_adapter,
+            weather_provider=wx_adapter,
+        )
+        return res
 
     @app.post("/api/v1/telemetry/batch", dependencies=[Depends(verify_api_key)])
     async def ingest_telemetry_batch(
@@ -496,16 +560,20 @@ def create_app(
     ) -> dict[str, Any]:
         payload_dict = await _decode_json_body(request)
         batch = TelemetryBatchRequest.model_validate(payload_dict)
-        inserted = updated = skipped_duplicate = 0
-        for reading in batch.readings:
-            res = store.upsert_telemetry_dedup(reading, staleness_ignored=False)
-            if res == "inserted":
-                inserted += 1
-            elif res == "updated":
-                updated += 1
-            else:
-                skipped_duplicate += 1
+        inserted, updated, skipped_duplicate = store.upsert_telemetry_batch(
+            batch.readings, staleness_ignored=False
+        )
         if inserted > 0 or updated > 0:
+            if any(
+                r.coolant_temp_c is not None
+                or r.control_module_v is not None
+                or r.ltft_pct is not None
+                for r in batch.readings
+            ):
+                anchor_ts = max(r.timestamp for r in batch.readings)
+                await _check_and_notify_vehicle_health(
+                    anchor_ts, ensure_utc(clock()), force_deep=True
+                )
             background_tasks.add_task(_enrich_and_sync_sheets, 90, True)
         return {
             "status": "ok",
@@ -522,11 +590,34 @@ def create_app(
 
     async def _run_trip_enrichment(trip_start_utc: datetime) -> dict[str, Any]:
         target = ensure_utc(trip_start_utc)
-        pts = store.get_telemetry_between(
-            target - timedelta(seconds=5),
-            target + timedelta(hours=6),
-            include_stale=False,
+        win_start = target - timedelta(minutes=5)
+        win_end = target + timedelta(hours=12)
+        window_pts = store.get_telemetry_between(
+            win_start, win_end, include_stale=False
         )
+        samples = store.get_companion_samples_between(win_start, win_end)
+        trips = segment_trips_and_cycles(
+            telemetry=window_pts,
+            companion_samples=samples,
+            home_geofence=home_geofence,
+            config=config,
+        )
+        matched = next(
+            (t for t in trips if abs((t.start_utc - target).total_seconds()) <= 2.0),
+            None,
+        )
+        if matched is not None:
+            pts = [
+                p
+                for p in window_pts
+                if matched.start_utc <= p.timestamp <= matched.end_utc
+            ]
+        else:
+            pts = [
+                p
+                for p in window_pts
+                if (target - timedelta(seconds=5)) <= p.timestamp <= (target + timedelta(hours=6))
+            ]
         res = await enrich_trip(
             trip_start_utc=target,
             telemetry=pts,
@@ -621,96 +712,37 @@ def create_app(
     @app.post("/api/v1/refuels", dependencies=[Depends(verify_api_key)])
     async def api_log_refuel(req: RefuelEntryRequest) -> dict[str, Any]:
         now_utc = ensure_utc(req.timestamp) if req.timestamp is not None else ensure_utc(clock())
-        existing_refuels = store.get_refuels_between()
-        prev_odo = next(
-            (r.odometer for r in reversed(existing_refuels) if r.odometer is not None),
-            None,
-        )
-
-        trip_miles = round(req.trip_miles, 1) if req.trip_miles is not None else None
-        if req.odometer is not None:
-            derived_odo = round(req.odometer, 1)
-        elif (
-            trip_miles is not None
-            and trip_miles > 1000.0
-            and prev_odo is not None
-            and trip_miles > prev_odo
-        ):
-            # Guard against total odometer accidentally typed into the Trip Miles field.
-            derived_odo = trip_miles
-            delta = round(derived_odo - prev_odo, 1)
-            trip_miles = delta if delta <= 1000.0 else None
-        elif prev_odo is not None and trip_miles is not None:
-            derived_odo = round(prev_odo + trip_miles, 1)
-        else:
-            derived_odo = None
-
-        if trip_miles is None and derived_odo is not None and prev_odo is not None and derived_odo > prev_odo:
-            delta = round(derived_odo - prev_odo, 1)
-            trip_miles = delta if delta <= 1000.0 else None
-
-        raw_card = (req.card_used or "").strip()
-        norm_card = normalize_card_name(raw_card) if raw_card else None
-        station_name = (req.station or "").strip()
-        is_costco = (
-            "costco" in station_name.lower()
-            if station_name
-            else (norm_card == "costco_visa")
-        )
-        if not station_name:
-            station_name = "Costco Gas" if is_costco else "Manual Entry"
-
-        if not norm_card:
-            quarter = ((now_utc.month - 1) // 3) + 1
-            ytd_before = store.get_ytd_gas_spend(year=now_utc.year, quarter=quarter)
-            norm_card, _ = select_best_card(is_costco, ytd_before, config)
-
-        metadata: dict[str, Any] = {}
-        if raw_card:
-            metadata["card_label"] = raw_card
-        if trip_miles is not None:
-            metadata["trip_miles"] = trip_miles
-        if req.displayed_mpg is not None:
-            metadata["displayed_mpg"] = round(req.displayed_mpg, 1)
-
-        total_cost = round(req.gallons * req.price_per_gal, 2)
-        event = RefuelEvent(
+        recorded = record_and_sync_refuel(
+            store=store,
+            config=config,
+            gallons=req.gallons,
+            price_per_gal=req.price_per_gal,
             timestamp=now_utc,
-            gallons=round(req.gallons, 4),
-            price_per_gal=round(req.price_per_gal, 4),
-            station=station_name,
-            odometer=derived_odo,
-            card_used=norm_card,
-            is_costco=is_costco,
+            station=req.station,
+            odometer=req.odometer,
+            trip_miles=req.trip_miles,
+            displayed_mpg=req.displayed_mpg,
+            card_used=req.card_used,
             is_full_tank=req.is_full_tank,
-            total_cost_usd=total_cost,
-            metadata=metadata,
+            refuel_sync=refuel_sheet_sync,
         )
-        store.record_refuel(event)
-        synced = refuel_sheet_sync.sync_refuel(event)
         dash_res = _sync_obd_sheets(days=90)
 
         summary = build_refuel_summary_payload(
             store=store, config=config, as_of=clock(), limit=5
         )
         latest_comp = summary["recent_comparisons"][0] if summary["recent_comparisons"] else None
-        eff_mpg = store.get_effective_mpg(
-            config.vehicle.baseline_mpg,
-            window_fillups=config.vehicle.mpg_window_fillups,
-            since_date=config.vehicle.mpg_since_date,
-            safety_factor=config.vehicle.mpg_safety_factor,
-        )
         return {
             "status": "logged",
             "timestamp": now_utc.isoformat(),
-            "station": station_name,
-            "odometer": derived_odo,
-            "trip_miles": trip_miles,
-            "card_used": norm_card,
+            "station": recorded.event.station,
+            "odometer": recorded.odometer,
+            "trip_miles": recorded.trip_miles,
+            "card_used": recorded.event.card_used,
             "is_full_tank": req.is_full_tank,
-            "total_cost_usd": total_cost,
-            "effective_mpg": eff_mpg,
-            "synced_to_sheets": synced,
+            "total_cost_usd": recorded.event.total_cost_usd,
+            "effective_mpg": recorded.effective_mpg,
+            "synced_to_sheets": recorded.synced_to_sheets,
             "dashboard_synced": bool(dash_res.get("synced")),
             "comparison": latest_comp,
         }
@@ -753,15 +785,26 @@ def main() -> None:
         if has_sheets
         else NoOpRefuelSync()
     )
+    cal_creds_raw = (
+        settings.google_calendar_credentials_path
+        or settings.google_sheets_credentials_path
+    )
+    cal_ids = [c.strip() for c in settings.google_calendar_ids.split(",") if c.strip()]
+    shift_end_provider = CachedCalendarShiftEndProvider(
+        calendar_ids=cal_ids,
+        creds_path=Path(cal_creds_raw) if cal_creds_raw else None,
+    )
     app = create_app(
         store=store,
         station_provider=provider,
         notifier=notifier,
         config=config,
         api_key=settings.telemetry_api_key,
+        weather_provider=OpenMeteoNwsWeatherAdapter(nws_station=settings.nws_station),
         home_geofence=resolve_home_geofence(settings),
         obd_sheets_sync=obd_sheets_sync,
         refuel_sync=refuel_sync,
+        shift_end_provider=shift_end_provider,
     )
     try:
         uvicorn.run(app, host=settings.server_host, port=settings.server_port)

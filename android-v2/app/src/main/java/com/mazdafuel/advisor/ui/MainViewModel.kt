@@ -10,7 +10,6 @@ import com.mazdafuel.advisor.core.EfficiencyResponse
 import com.mazdafuel.advisor.core.HealthResponse
 import com.mazdafuel.advisor.core.ObdSnapshot
 import com.mazdafuel.advisor.core.OverviewResponse
-import com.mazdafuel.advisor.core.PassiveCompanionObdAdapter
 import com.mazdafuel.advisor.core.PidProbeResult
 import com.mazdafuel.advisor.core.RefuelDraft
 import com.mazdafuel.advisor.core.RefuelDraftCache
@@ -24,6 +23,7 @@ import com.mazdafuel.advisor.core.TripCategory
 import com.mazdafuel.advisor.core.TripDetailResponse
 import com.mazdafuel.advisor.core.TripsResponse
 import com.mazdafuel.advisor.platform.AndroidAutoBannerNotifier
+import com.mazdafuel.advisor.platform.OfferScreenWatcherService
 import com.mazdafuel.advisor.platform.AppDatabase
 import com.mazdafuel.advisor.platform.AppSettingsStore
 import com.mazdafuel.advisor.platform.OkHttpApiTransport
@@ -75,6 +75,7 @@ data class MainUiState(
     val passiveOfferCaptureEnabled: Boolean = true,
     val mirrorNtfyToAndroidAuto: Boolean = true,
     val mirrorNtfyOnlyInCar: Boolean = true,
+    val offerScreenWatcherActive: Boolean = false,
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -82,7 +83,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val settings = AppSettingsStore(ctx)
     private val store = RoomPendingSyncStore(AppDatabase.getInstance(ctx))
     private val transport = OkHttpApiTransport(settings)
-    private val obdSource = PassiveCompanionObdAdapter(transport)
     private val syncRepo = SyncRepository(store, transport)
     private val vlinker = VlinkerFdBluetoothAdapter(ctx)
     private val refuelDraftCache = RefuelDraftCache(settings.asRefuelDraftStorage())
@@ -99,7 +99,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             wifiOnlyBatchSync = settings.wifiOnlyBatchSync,
             shiftModeActive = settings.shiftModeActive,
             tripCategory = settings.tripCategory,
-            recordingActive = settings.recordingActive,
+            recordingActive = SensorRecorderService.running.value,
             obdDeviceName = settings.obdDeviceName,
             obdDeviceAddress = settings.obdDeviceAddress,
             refuelDraft = refuelDraftCache.load(),
@@ -121,6 +121,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             store.observePendingCount().collect { count ->
                 _ui.update { it.copy(pendingQueueCount = count) }
+            }
+        }
+        viewModelScope.launch {
+            OfferScreenWatcherService.running.collect { active ->
+                _ui.update { it.copy(offerScreenWatcherActive = active) }
+            }
+        }
+        viewModelScope.launch {
+            SensorRecorderService.running.collect { active ->
+                _ui.update { it.copy(recordingActive = active) }
             }
         }
         refreshAll()
@@ -255,7 +265,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val ov = ovResult.getOrNull()
-            val obd = obdSource.getLatestSnapshot().getOrNull()
+            val obd = ov?.let(ObdSnapshot::fromOverview)
             val hl = transport.getHealth(days = 30).getOrNull()
             val sheet = transport.getSheetPreview(tab = _ui.value.selectedSheetTab).getOrNull()
             val refuelSum = transport.getRefuelSummary().getOrNull()
@@ -377,6 +387,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     loadSheetPreview()
                 }
                 is RefuelSubmitOutcome.QueuedOffline -> {
+                    SyncWorker.enqueueWhenConnected(ctx, settings.wifiOnlyBatchSync)
                     _ui.update {
                         it.copy(
                             isSubmittingRefuel = false,
@@ -463,5 +474,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             toast("Notification permission required to post Android Auto banner")
         }
+    }
+
+    fun startOfferScreenWatcher(resultCode: Int, data: Intent) {
+        ContextCompat.startForegroundService(ctx, OfferScreenWatcherService.startIntent(ctx, resultCode, data))
+        toast("Offer Screen Watcher (OCR) started")
+    }
+
+    fun stopOfferScreenWatcher() {
+        ctx.stopService(Intent(ctx, OfferScreenWatcherService::class.java))
+        toast("Offer Screen Watcher stopped")
     }
 }

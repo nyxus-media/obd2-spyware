@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import statistics
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 
@@ -10,10 +11,14 @@ from mazda_fuel_advisor.config import AppConfig, RuntimeSettings
 from mazda_fuel_advisor.db import FuelAdvisorStore
 from mazda_fuel_advisor.earnings_analytics import _cluster_shifts
 from mazda_fuel_advisor.models import (
+    RefuelEvent,
     TelemetryReading,
     TripSummary,
+    YtdGasSpend,
     ensure_utc,
 )
+from mazda_fuel_advisor.sheet_import import normalize_card_name
+from mazda_fuel_advisor.stations import select_best_card
 from mazda_fuel_advisor.trip_analytics import (
     _WARM_ECT_C,
     _is_live_engine_point,
@@ -687,3 +692,121 @@ def compute_idle_vs_start_analysis(
         "cold_start_penalty_gal": round(cold_start_penalty_gal, 4),
         "cycles": cycle_rows,
     }
+
+
+@dataclass(frozen=True)
+class RecordedRefuelResult:
+    """Outcome of recording, normalizing, and optionally syncing a refuel event."""
+
+    event: RefuelEvent
+    odometer: float | None
+    trip_miles: float | None
+    effective_mpg: float
+    synced_to_sheets: bool
+    ytd_card_spend: YtdGasSpend
+
+
+def record_and_sync_refuel(
+    *,
+    store: FuelAdvisorStore,
+    config: AppConfig,
+    gallons: float,
+    price_per_gal: float,
+    timestamp: datetime,
+    station: str | None = None,
+    odometer: float | None = None,
+    trip_miles: float | None = None,
+    displayed_mpg: float | None = None,
+    card_used: str | None = None,
+    is_full_tank: bool = True,
+    refuel_sync: Any | None = None,
+) -> RecordedRefuelResult:
+    """Normalize card/station, derive odometer/trip miles, persist refuel, and sync."""
+    ts_utc = ensure_utc(timestamp)
+    existing_refuels = store.get_refuels_between()
+    prev_odo = next(
+        (r.odometer for r in reversed(existing_refuels) if r.odometer is not None),
+        None,
+    )
+
+    derived_trip_miles = round(trip_miles, 1) if trip_miles is not None else None
+    if odometer is not None:
+        derived_odo: float | None = round(odometer, 1)
+    elif (
+        derived_trip_miles is not None
+        and derived_trip_miles > 1000.0
+        and prev_odo is not None
+        and derived_trip_miles > prev_odo
+    ):
+        # Guard against total odometer accidentally typed into the Trip Miles field.
+        derived_odo = derived_trip_miles
+        delta = round(derived_odo - prev_odo, 1)
+        derived_trip_miles = delta if delta <= 1000.0 else None
+    elif prev_odo is not None and derived_trip_miles is not None:
+        derived_odo = round(prev_odo + derived_trip_miles, 1)
+    else:
+        derived_odo = None
+
+    if (
+        derived_trip_miles is None
+        and derived_odo is not None
+        and prev_odo is not None
+        and derived_odo > prev_odo
+    ):
+        delta = round(derived_odo - prev_odo, 1)
+        derived_trip_miles = delta if delta <= 1000.0 else None
+
+    raw_card = (card_used or "").strip()
+    norm_card = normalize_card_name(raw_card) if raw_card else None
+    station_name = (station or "").strip()
+    is_costco = (
+        "costco" in station_name.lower()
+        if station_name
+        else (norm_card == "costco_visa")
+    )
+    if not station_name:
+        station_name = "Costco Gas" if is_costco else "Manual Entry"
+
+    quarter = ((ts_utc.month - 1) // 3) + 1
+    if not norm_card:
+        ytd_before = store.get_ytd_gas_spend(year=ts_utc.year, quarter=quarter)
+        norm_card, _ = select_best_card(is_costco, ytd_before, config)
+
+    metadata: dict[str, Any] = {}
+    if raw_card:
+        metadata["card_label"] = raw_card
+    if derived_trip_miles is not None:
+        metadata["trip_miles"] = derived_trip_miles
+    if displayed_mpg is not None:
+        metadata["displayed_mpg"] = round(displayed_mpg, 1)
+
+    total_cost = round(gallons * price_per_gal, 2)
+    event = RefuelEvent(
+        timestamp=ts_utc,
+        gallons=round(gallons, 4),
+        price_per_gal=round(price_per_gal, 4),
+        station=station_name,
+        odometer=derived_odo,
+        card_used=norm_card,
+        is_costco=is_costco,
+        is_full_tank=is_full_tank,
+        total_cost_usd=total_cost,
+        metadata=metadata,
+    )
+    store.record_refuel(event)
+    synced = bool(refuel_sync.sync_refuel(event)) if refuel_sync is not None else False
+    eff_mpg = store.get_effective_mpg(
+        config.vehicle.baseline_mpg,
+        window_fillups=config.vehicle.mpg_window_fillups,
+        since_date=config.vehicle.mpg_since_date,
+        safety_factor=config.vehicle.mpg_safety_factor,
+    )
+    ytd_after = store.get_ytd_gas_spend(year=ts_utc.year, quarter=quarter)
+    return RecordedRefuelResult(
+        event=event,
+        odometer=derived_odo,
+        trip_miles=derived_trip_miles,
+        effective_mpg=eff_mpg,
+        synced_to_sheets=synced,
+        ytd_card_spend=ytd_after,
+    )

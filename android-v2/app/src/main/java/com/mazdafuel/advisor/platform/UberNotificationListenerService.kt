@@ -11,6 +11,7 @@ import com.mazdafuel.advisor.core.OfferCaptureDto
 import com.mazdafuel.advisor.core.OfferTextParser
 import com.mazdafuel.advisor.core.UberNotificationClassifier
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -29,6 +30,11 @@ class UberNotificationListenerService : NotificationListenerService() {
         val extras = sbn.notification.extras
         val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()
         val text = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+        if (sbn.packageName == "com.ubercab.driver" &&
+            title?.contains("uber request", ignoreCase = true) == true
+        ) {
+            lastUberRequestAtMs.set(System.currentTimeMillis())
+        }
         val settings = AppSettingsStore(applicationContext)
 
         if (NtfyBridgeMapper.isNtfyPackage(sbn.packageName)) {
@@ -96,6 +102,10 @@ class UberNotificationListenerService : NotificationListenerService() {
             if (offerCapture != null) {
                 store.enqueueOfferCapture(offerCapture)
             }
+            SyncWorker.enqueueWhenConnected(
+                applicationContext,
+                settings.wifiOnlyBatchSync,
+            )
         }
     }
 
@@ -150,5 +160,6 @@ class UberNotificationListenerService : NotificationListenerService() {
     companion object {
         private const val TRANSIENT_DEDUP_MS = 5_000L
         private const val ONGOING_DEDUP_MS = 60_000L
+        val lastUberRequestAtMs = AtomicLong(0L)
     }
 }

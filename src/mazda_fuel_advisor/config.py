@@ -163,6 +163,19 @@ class OrderTaggingConfig(BaseModel):
     )
 
 
+class DeliveryHubConfig(BaseModel):
+    """Named staging/delivery hub with active hours on a 06:00-anchored service day."""
+
+    name: str
+    lat: float
+    lon: float
+    radius_miles: float = 3.5
+    is_primary: bool = False
+    active_all_hours: bool = False
+    weekday_close_hour: float = 23.0
+    weekend_close_hour: float = 25.0
+
+
 class OfferAdvisorConfig(BaseModel):
     """Staging hub and $/mi thresholds for live Uber Driver offer evaluation."""
 
@@ -171,9 +184,55 @@ class OfferAdvisorConfig(BaseModel):
     staging_lon: float = -77.5096
     staging_free_radius_miles: float = 1.5
     return_road_factor: float = 1.3
-    floor_usd_per_mile: float = 1.00
-    target_usd_per_mile: float = 1.50
+    floor_usd_per_mile: float = 0.75
+    target_usd_per_mile: float = 1.15
     min_acceptance_rate_pct: float = 50.0
+    min_stay_minutes_left: float = 75.0
+    end_of_shift_home_minutes: float = 60.0
+    expected_orders_per_hour: float = 2.0
+    delivery_hubs: list[DeliveryHubConfig] = Field(
+        default_factory=lambda: [
+            DeliveryHubConfig(
+                name="Central Park",
+                lat=38.3016,
+                lon=-77.5096,
+                radius_miles=3.0,
+                is_primary=True,
+                active_all_hours=True,
+            ),
+            DeliveryHubConfig(
+                name="Downtown Fburg",
+                lat=38.3032,
+                lon=-77.4605,
+                radius_miles=2.5,
+                active_all_hours=True,
+            ),
+            DeliveryHubConfig(
+                name="Warrenton Rd",
+                lat=38.3525,
+                lon=-77.5070,
+                radius_miles=3.0,
+                weekday_close_hour=25.0,
+                weekend_close_hour=25.0,
+            ),
+            DeliveryHubConfig(
+                name="Southpoint",
+                lat=38.2215,
+                lon=-77.5050,
+                radius_miles=3.0,
+                weekday_close_hour=23.0,
+                weekend_close_hour=25.0,
+            ),
+            DeliveryHubConfig(
+                name="Stafford",
+                lat=38.4749,
+                lon=-77.4150,
+                radius_miles=4.0,
+                weekday_close_hour=23.0,
+                weekend_close_hour=24.5,
+            ),
+        ]
+    )
 
 
 class AppConfig(BaseModel):
@@ -216,6 +275,10 @@ class RuntimeSettings(BaseSettings):
     google_sheets_credentials_path: str = ""
     google_sheets_worksheet_name: str = "Mazda3"
     google_sheets_form_responses_tab: str = "Form Responses 1"
+    google_calendar_credentials_path: str = ""
+    google_calendar_ids: str = ""
+    calendar_autostart_lookahead_minutes: int = 75
+    calendar_autostart_log_path: Path = Path("data/calendar_autostart.log")
     nws_station: str = ""
     earnings_folder: str = ""
     home_lat: float | None = None

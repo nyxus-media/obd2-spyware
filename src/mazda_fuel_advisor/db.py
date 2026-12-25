@@ -284,37 +284,6 @@ class FuelAdvisorStore:
                     details_json TEXT NOT NULL DEFAULT '{}'
                 );
 
-                CREATE TABLE IF NOT EXISTS ignition_cycles (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    start_utc TEXT NOT NULL UNIQUE,
-                    end_utc TEXT NOT NULL,
-                    is_cold_start INTEGER NOT NULL DEFAULT 0,
-                    start_coolant_c REAL,
-                    end_coolant_c REAL,
-                    resting_voltage_v REAL,
-                    avg_charging_voltage_v REAL,
-                    warmup_seconds INTEGER,
-                    distance_miles REAL NOT NULL DEFAULT 0.0,
-                    fuel_gallons REAL NOT NULL DEFAULT 0.0
-                );
-
-                CREATE TABLE IF NOT EXISTS trips (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    start_utc TEXT NOT NULL UNIQUE,
-                    end_utc TEXT NOT NULL,
-                    trip_category TEXT NOT NULL,
-                    fuel_source TEXT NOT NULL DEFAULT 'obd_maf',
-                    distance_miles REAL NOT NULL DEFAULT 0.0,
-                    fuel_gallons REAL NOT NULL DEFAULT 0.0,
-                    idle_gallons REAL NOT NULL DEFAULT 0.0,
-                    cold_start_gallons REAL NOT NULL DEFAULT 0.0,
-                    moving_gallons REAL NOT NULL DEFAULT 0.0,
-                    climb_meters REAL NOT NULL DEFAULT 0.0,
-                    restart_count INTEGER NOT NULL DEFAULT 0,
-                    place_label TEXT,
-                    enriched_at TEXT
-                );
-
                 CREATE TABLE IF NOT EXISTS place_aliases (
                     place_id TEXT PRIMARY KEY,
                     alias_name TEXT NOT NULL,
@@ -916,6 +885,12 @@ class FuelAdvisorStore:
         with self._lock:
             rows = self._conn.execute(query, (start_iso, end_iso)).fetchall()
         return [self._row_to_reading(row) for row in rows]
+
+    def count_refuels(self) -> int:
+        """Return total count of stored refuel events."""
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) FROM refuels").fetchone()
+            return int(row[0]) if row is not None else 0
 
     def get_refuels_between(
         self, start: datetime | None = None, end: datetime | None = None

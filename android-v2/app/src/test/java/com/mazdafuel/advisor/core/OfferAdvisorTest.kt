@@ -32,7 +32,22 @@ class OfferAdvisorTest {
         )
         assertTrue(
             OfferTextParser.looksLikeOffer(
-                listOf("Last Delivery trip", "$20.85", "Exclusive", "$11.50", "24 min (5.2 mi)", "Accept"),
+                listOf("Last Delivery trip", "$20.85", "Safety Toolkit", "Exclusive", "$11.50", "24 min (5.2 mi)", "Accept"),
+            ),
+        )
+        assertFalse(
+            OfferTextParser.looksLikeOffer(
+                listOf("Home", "$10.07", "Safety Toolkit", "0.4 mi", "2 min", "Pick up 1 order", "Waybill"),
+            ),
+        )
+        assertFalse(
+            OfferTextParser.looksLikeOffer(
+                listOf("Home", "$0.00", "Safety Toolkit", "Trip Radar", "0.4 mi", "Finding trips"),
+            ),
+        )
+        assertTrue(
+            OfferTextParser.looksLikeOffer(
+                listOf("$11.50", "24 min (5.2 mi)", "Wawa"),
             ),
         )
         assertFalse(
@@ -80,11 +95,11 @@ class OfferAdvisorTest {
             config = cfg,
         )
         assertTrue(outOfZone.returnDeadheadMiles > 10.0)
-        assertTrue(outOfZone.effectiveUsdPerMile < 1.0)
+        assertTrue(outOfZone.effectiveUsdPerMile < 0.75)
         assertEquals("SKIP", outOfZone.verdict)
 
         val borderline = OfferEvaluator.evaluate(
-            payoutUsd = 6.25,
+            payoutUsd = 5.00,
             offerMiles = 5.0,
             dropoffLat = 38.3016,
             dropoffLon = -77.5096,

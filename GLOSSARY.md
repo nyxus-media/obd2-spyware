@@ -89,3 +89,19 @@ _Avoid_: Daypart, shift slot, time bucket
 **Season**:
 A meteorological three-month calendar season (Winter, Spring, Summer, or Fall) derived from a Delivery Order's local dispatch date.
 _Avoid_: Quarter, period
+
+**Delivery Hub**:
+A named cluster of restaurants where the driver can stage and receive steady dispatches during its active operating hours, either as the primary home hub or an active secondary hub.
+_Avoid_: Hotspot, staging zone, secondary market
+
+**Return Deadhead**:
+Unpaid repositioning distance required after a customer dropoff to return to an active Delivery Hub or, near the end of a Shift, toward Home.
+_Avoid_: Bounce-back miles, empty return
+
+**Offer Capture**:
+An observed incoming delivery dispatch offer presented to the driver before acceptance or rejection, recording offered payout, distance, estimated duration, and dropoff location hint.
+_Avoid_: Screen scrape, raw ping
+
+**Offer Verdict**:
+An advisory classification (`TAKE`, `BORDERLINE`, or `SKIP`) comparing an offer's effective payout per mile (including Return Deadhead) against the driver's floor and target thresholds.
+_Avoid_: Ping score, accept signal

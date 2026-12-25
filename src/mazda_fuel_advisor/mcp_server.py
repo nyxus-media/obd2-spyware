@@ -9,21 +9,20 @@ from mcp.server.mcpserver import MCPServer
 
 from mazda_fuel_advisor.analytics_queries import (
     build_efficiency_breakdown,
-    build_overview_payload,
     build_trips_report,
     build_vehicle_health_report,
+    record_and_sync_refuel,
     resolve_home_geofence,
 )
 from mazda_fuel_advisor.config import AppConfig, RuntimeSettings, load_app_config
 from mazda_fuel_advisor.db import FuelAdvisorStore
-from mazda_fuel_advisor.enrichment import enrich_recent_trips
 from mazda_fuel_advisor.earnings_pipeline import (
     build_earnings_summary,
     import_earnings_path,
     log_shift_mileage as persist_shift_mileage,
     resolve_hourly_time_value,
 )
-from mazda_fuel_advisor.models import RefuelEvent, ensure_utc
+from mazda_fuel_advisor.models import ensure_utc
 from mazda_fuel_advisor.notifier import Notifier, NtfyNotifier
 from mazda_fuel_advisor.order_tagging import (
     NominatimReverseGeocoderAdapter,
@@ -45,13 +44,13 @@ from mazda_fuel_advisor.sheets_sync import (
     ObdTelemetrySheetsSyncAdapter,
     RefuelSyncAdapter,
     WeeklyEarningsSyncAdapter,
+    enrich_and_sync_obd_sheets,
     sync_delivery_analytics_workbook,
 )
 from mazda_fuel_advisor.stations import (
     GooglePlacesStationAdapter,
     StationProvider,
     rank_gas_stops,
-    select_best_card,
 )
 from mazda_fuel_advisor.timeline_import import (
     import_timeline_json as run_timeline_json_import,
@@ -83,6 +82,7 @@ class FuelAdvisorMCPService:
         obd_sheets_sync: ObdTelemetrySheetsSyncAdapter | None = None,
         geocoder: ReverseGeocoder | None = None,
         delivery_analytics_sync: DeliveryAnalyticsSheetsSyncAdapter | None = None,
+        nws_station: str = "",
     ) -> None:
         self._store = store
         self._provider = station_provider
@@ -99,6 +99,7 @@ class FuelAdvisorMCPService:
         self._home_geofence = home_geofence
         self._timeline_folder = timeline_folder
         self._torque_csv_folder = torque_csv_folder
+        self._nws_station = nws_station
         self._geocoder = geocoder or NominatimReverseGeocoderAdapter(
             user_agent=config.order_tagging.nominatim_user_agent,
             min_interval_seconds=config.order_tagging.nominatim_min_interval_seconds,
@@ -230,40 +231,30 @@ class FuelAdvisorMCPService:
         is_full_tank: bool = True,
     ) -> dict[str, Any]:
         now_utc = ensure_utc(self._clock())
-        is_costco = "costco" in station.lower()
-        quarter = ((now_utc.month - 1) // 3) + 1
-        ytd_before = self._store.get_ytd_gas_spend(year=now_utc.year, quarter=quarter)
-
-        chosen_card = card_used
-        if not chosen_card:
-            chosen_card, _ = select_best_card(is_costco, ytd_before, self._config)
-
-        total_cost = round(gallons * price_per_gal, 2)
-        event = RefuelEvent(
-            timestamp=now_utc,
+        recorded = record_and_sync_refuel(
+            store=self._store,
+            config=self._config,
             gallons=gallons,
             price_per_gal=price_per_gal,
+            timestamp=now_utc,
             station=station,
             odometer=odometer,
-            card_used=chosen_card,
-            is_costco=is_costco,
+            card_used=card_used,
             is_full_tank=is_full_tank,
-            total_cost_usd=total_cost,
+            refuel_sync=self._sync,
         )
-        self._store.record_refuel(event)
-        synced = self._sync.sync_refuel(event)
-        new_mpg = self._effective_mpg()
-        ytd_after = self._store.get_ytd_gas_spend(year=now_utc.year, quarter=quarter)
 
         return {
             "status": "logged",
-            "station": station,
-            "is_costco": is_costco,
-            "card_used": chosen_card,
-            "total_cost_usd": total_cost,
-            "effective_mpg": new_mpg,
-            "synced_to_sheets": synced,
-            "ytd_card_spend": ytd_after.model_dump(),
+            "station": recorded.event.station,
+            "is_costco": recorded.event.is_costco,
+            "odometer": recorded.odometer,
+            "trip_miles": recorded.trip_miles,
+            "card_used": recorded.event.card_used,
+            "total_cost_usd": recorded.event.total_cost_usd,
+            "effective_mpg": recorded.effective_mpg,
+            "synced_to_sheets": recorded.synced_to_sheets,
+            "ytd_card_spend": recorded.ytd_card_spend.model_dump(),
         }
 
     async def import_uber_earnings(
@@ -386,44 +377,17 @@ class FuelAdvisorMCPService:
 
     async def sync_obd_sheets(self, days: int = 90, enrich: bool = True) -> dict[str, Any]:
         now_utc = ensure_utc(self._clock())
-        if enrich:
-            await enrich_recent_trips(
-                store=self._store,
-                config=self._config,
-                days=min(days, 30),
-                home_geofence=self._home_geofence,
-                as_of=now_utc,
-            )
-        overview = build_overview_payload(
+        res, _ = await enrich_and_sync_obd_sheets(
             store=self._store,
             config=self._config,
-            home_geofence=self._home_geofence,
-            as_of=now_utc,
-        )
-        trips_rep = build_trips_report(
-            store=self._store,
-            config=self._config,
+            obd_sync=self._obd_sheets_sync,
             days=days,
+            enrich=enrich,
             home_geofence=self._home_geofence,
             as_of=now_utc,
+            nws_station=self._nws_station,
         )
-        efficiency = build_efficiency_breakdown(
-            store=self._store,
-            config=self._config,
-            days=min(days, 30),
-            home_geofence=self._home_geofence,
-            as_of=now_utc,
-        )
-        health = build_vehicle_health_report(
-            store=self._store, config=self._config, days=min(days, 30), as_of=now_utc
-        )
-        return self._obd_sheets_sync.sync_obd_views(
-            overview=overview,
-            trips_report=trips_rep,
-            efficiency=efficiency,
-            health=health,
-            tz_name=self._config.vehicle.timezone,
-        )
+        return res
 
     async def enrich_order_tags(self, force_regeocode: bool = False) -> dict[str, Any]:
         res = await run_order_tag_enrichment(
@@ -548,6 +512,7 @@ def _build_runtime_service() -> tuple[FuelAdvisorMCPService, FuelAdvisorStore]:
             spreadsheet_id=settings.google_sheets_spreadsheet_id,
             credentials_path=settings.google_sheets_credentials_path,
             worksheet_name=config.earnings.sheets_worksheet_name,
+            tz_name=config.vehicle.timezone,
         )
         if has_sheets
         else NoOpWeeklyEarningsSync()
@@ -592,6 +557,7 @@ def _build_runtime_service() -> tuple[FuelAdvisorMCPService, FuelAdvisorStore]:
                 )
                 else NoOpDeliveryAnalyticsSheetsSync()
             ),
+            nws_station=settings.nws_station,
         ),
         store,
     )

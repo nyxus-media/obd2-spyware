@@ -25,8 +25,8 @@ class _SimProvider:
                 place_id="pinned_costco_sample",
                 name="Costco Gas - Sample",
                 address="100 Main St, Springfield, IL 62701",
-                lat=39.7817,
-                lon=-89.6501,
+                lat=39.2905,
+                lon=-89.5155,
                 is_costco=True,
                 price_per_gal=None,
                 hours={
@@ -43,8 +43,8 @@ class _SimProvider:
                 place_id="sim_sheetz_main",
                 name="Sheetz - Main St",
                 address="250 Main St, Springfield, IL 62701",
-                lat=39.7824,
-                lon=-89.6580,
+                lat=39.2912,
+                lon=-89.5234,
                 is_costco=False,
                 price_per_gal=3.05,
                 is_open=True,
@@ -71,17 +71,17 @@ def _build_shift_events() -> list[tuple[str, datetime, float, float, float, floa
     t = datetime(2026, 12, 9, 2, 29, tzinfo=timezone.utc)
     return [
         # 1. Driving along Main St near Costco at ~44% with slosh jitter -> opportunistic Costco closing alert
-        ("Slosh jitter #1 near Main St Costco", t, 45.2, 39.7817, -89.6226, 270.0, 35.0),
-        ("Slosh jitter #2 near Main St Costco", t + timedelta(seconds=30), 43.0, 39.7817, -89.6266, 270.0, 35.0),
-        ("Slosh jitter #3 near Main St Costco", t + timedelta(seconds=60), 43.8, 39.7817, -89.6306, 270.0, 35.0),
+        ("Slosh jitter #1 near Main St Costco", t, 45.2, 39.2905, -89.4880, 270.0, 35.0),
+        ("Slosh jitter #2 near Main St Costco", t + timedelta(seconds=30), 43.0, 39.2905, -89.4920, 270.0, 35.0),
+        ("Slosh jitter #3 near Main St Costco", t + timedelta(seconds=60), 43.8, 39.2905, -89.4960, 270.0, 35.0),
         # 2. 7-minute restaurant pickup stop (engine off, then restart warmup)
-        ("Restart after 7m restaurant stop #1", t + timedelta(minutes=8), 19.5, 39.7822, -89.6326, 270.0, 25.0),
-        ("Restart after 7m restaurant stop #2", t + timedelta(minutes=8, seconds=30), 19.0, 39.7822, -89.6346, 270.0, 30.0),
-        ("Restart after 7m restaurant stop #3 (LOW)", t + timedelta(minutes=9), 18.8, 39.7822, -89.6366, 270.0, 32.0),
+        ("Restart after 7m restaurant stop #1", t + timedelta(minutes=8), 19.5, 39.2910, -89.4980, 270.0, 25.0),
+        ("Restart after 7m restaurant stop #2", t + timedelta(minutes=8, seconds=30), 19.0, 39.2910, -89.5000, 270.0, 30.0),
+        ("Restart after 7m restaurant stop #3 (LOW)", t + timedelta(minutes=9), 18.8, 39.2910, -89.5020, 270.0, 32.0),
         # 3. Escalate to CRITICAL after window clears
-        ("Fuel drops to 9.5% (CRITICAL)", t + timedelta(minutes=15), 9.5, 39.7822, -89.6396, 270.0, 30.0),
+        ("Fuel drops to 9.5% (CRITICAL)", t + timedelta(minutes=15), 9.5, 39.2910, -89.5050, 270.0, 30.0),
         # 4. Refuel at Costco -> resets to OK
-        ("Refueled at Costco (97%)", t + timedelta(minutes=22), 97.0, 39.7817, -89.6501, 90.0, 15.0),
+        ("Refueled at Costco (97%)", t + timedelta(minutes=22), 97.0, 39.2905, -89.5155, 90.0, 15.0),
     ]
 
 

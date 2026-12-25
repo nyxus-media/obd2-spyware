@@ -1,6 +1,9 @@
 package com.mazdafuel.advisor
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
@@ -71,6 +74,17 @@ private fun MazdaFuelAdvisorApp(vm: MainViewModel = viewModel()) {
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) vm.uploadTimelineUri(uri)
+    }
+
+    val screenWatcherLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        val data = res.data
+        if (res.resultCode == Activity.RESULT_OK && data != null) {
+            vm.startOfferScreenWatcher(res.resultCode, data)
+        } else {
+            Toast.makeText(ctx, "Screen capture permission cancelled", Toast.LENGTH_SHORT).show()
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -161,6 +175,14 @@ private fun MazdaFuelAdvisorApp(vm: MainViewModel = viewModel()) {
                     onTogglePassiveOfferCapture = vm::setPassiveOfferCapture,
                     onToggleMirrorNtfy = vm::setMirrorNtfyToAndroidAuto,
                     onToggleMirrorNtfyOnlyInCar = vm::setMirrorNtfyOnlyInCar,
+                    onToggleOfferScreenWatcher = {
+                        if (state.offerScreenWatcherActive) {
+                            vm.stopOfferScreenWatcher()
+                        } else {
+                            val mpm = ctx.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                            screenWatcherLauncher.launch(mpm.createScreenCaptureIntent())
+                        }
+                    },
                     onSendTestAaBanner = vm::sendTestAndroidAutoBanner,
                 )
             }

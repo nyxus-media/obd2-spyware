@@ -3,8 +3,10 @@ package com.mazdafuel.advisor.platform
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -33,6 +35,19 @@ class SyncWorker(
             val req = OneTimeWorkRequestBuilder<SyncWorker>().build()
             WorkManager.getInstance(context.applicationContext)
                 .enqueueUniqueWork("mazda_fuel_sync", ExistingWorkPolicy.REPLACE, req)
+        }
+
+        fun enqueueWhenConnected(context: Context, wifiOnly: Boolean) {
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(
+                    if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED
+                )
+                .build()
+            val req = OneTimeWorkRequestBuilder<SyncWorker>()
+                .setConstraints(constraints)
+                .build()
+            WorkManager.getInstance(context.applicationContext)
+                .enqueueUniqueWork("mazda_fuel_auto_sync", ExistingWorkPolicy.KEEP, req)
         }
 
         fun isOnWifi(context: Context): Boolean {

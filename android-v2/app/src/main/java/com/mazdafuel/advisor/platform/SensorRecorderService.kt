@@ -1,5 +1,6 @@
 package com.mazdafuel.advisor.platform
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -7,14 +8,18 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.location.Location
+import android.os.Build
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.google.android.gms.location.FusedLocationProviderClient
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
@@ -31,6 +36,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -68,6 +76,29 @@ class SensorRecorderService : Service(), SensorEventListener {
         ensureChannels()
     }
 
+    private fun hasLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.ACCESS_COARSE_LOCATION,
+            ) == PackageManager.PERMISSION_GRANTED
+
+    private fun hasBluetoothPermission(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.BLUETOOTH_CONNECT,
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.BLUETOOTH,
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+
     @SuppressLint("MissingPermission")
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
@@ -75,8 +106,29 @@ class SensorRecorderService : Service(), SensorEventListener {
             return START_NOT_STICKY
         }
 
-        startForeground(NOTIF_ID, buildNotification())
+        val hasLocation = hasLocationPermission()
+        val hasBluetooth = hasBluetoothPermission()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            var fgsType = 0
+            if (hasLocation) {
+                fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            }
+            if (hasBluetooth) {
+                fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            }
+            if (fgsType == 0) {
+                settings.recordingActive = false
+                _running.value = false
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            startForeground(NOTIF_ID, buildNotification(), fgsType)
+        } else {
+            startForeground(NOTIF_ID, buildNotification())
+        }
         settings.recordingActive = true
+        _running.value = true
 
         sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)?.let { accel ->
             sensorManager.registerListener(this, accel, SensorManager.SENSOR_DELAY_GAME)
@@ -85,11 +137,13 @@ class SensorRecorderService : Service(), SensorEventListener {
             sensorManager.registerListener(this, baro, SensorManager.SENSOR_DELAY_NORMAL)
         }
 
-        runCatching {
-            val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 5000L)
-                .setMinUpdateIntervalMillis(2500L)
-                .build()
-            fusedLocation.requestLocationUpdates(req, locationCallback, Looper.getMainLooper())
+        if (hasLocation) {
+            runCatching {
+                val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 5000L)
+                    .setMinUpdateIntervalMillis(2500L)
+                    .build()
+                fusedLocation.requestLocationUpdates(req, locationCallback, Looper.getMainLooper())
+            }
         }
 
         flushJob?.cancel()
@@ -103,15 +157,17 @@ class SensorRecorderService : Service(), SensorEventListener {
 
                 // 1. Poll vLinker FD over Bluetooth Classic SPP (with auto-reconnect on engine-off stops)
                 var obdPoll: LiveObdPoll? = null
-                if (!vlinker.isConnected) {
-                    vlinker.connectAndInit(settings.obdDeviceAddress)
-                }
-                if (vlinker.isConnected) {
-                    val pollRes = vlinker.pollSnapshot()
-                    if (pollRes.isSuccess) {
-                        obdPoll = pollRes.getOrNull()
-                    } else {
-                        vlinker.disconnect()
+                if (hasBluetooth) {
+                    if (!vlinker.isConnected) {
+                        vlinker.connectAndInit(settings.obdDeviceAddress)
+                    }
+                    if (vlinker.isConnected) {
+                        val pollRes = vlinker.pollSnapshot()
+                        if (pollRes.isSuccess) {
+                            obdPoll = pollRes.getOrNull()
+                        } else {
+                            vlinker.disconnect()
+                        }
                     }
                 }
 
@@ -128,13 +184,13 @@ class SensorRecorderService : Service(), SensorEventListener {
                 )
                 store.enqueueSample(sample)
 
-                if (loc != null && obdPoll?.fuelPct != null) {
+                if (obdPoll?.fuelPct != null) {
                     val reading = TelemetryReadingDto(
                         timestamp = nowIso,
                         fuelPct = obdPoll.fuelPct,
-                        lat = loc.latitude,
-                        lon = loc.longitude,
-                        bearing = if (loc.hasBearing()) loc.bearing.toDouble() else null,
+                        lat = loc?.latitude ?: 0.0,
+                        lon = loc?.longitude ?: 0.0,
+                        bearing = if (loc != null && loc.hasBearing()) loc.bearing.toDouble() else null,
                         speedMph = effectiveSpd,
                         source = "vlinker_fd_v2",
                         rawPid = obdPoll.rawPid,
@@ -153,13 +209,13 @@ class SensorRecorderService : Service(), SensorEventListener {
                         distSinceClearKm = obdPoll.distSinceClearKm,
                         odometerKm = obdPoll.odometerKm,
                         controlModuleV = obdPoll.controlModuleV,
-                        gpsAltitudeM = if (loc.hasAltitude()) loc.altitude else null,
-                        gpsAccuracyM = if (loc.hasAccuracy()) loc.accuracy.toDouble() else null,
+                        gpsAltitudeM = if (loc != null && loc.hasAltitude()) loc.altitude else null,
+                        gpsAccuracyM = if (loc != null && loc.hasAccuracy()) loc.accuracy.toDouble() else null,
                     )
                     store.enqueueTelemetry(reading)
 
-                    // Live 15s ping to Windows server for real-time ntfy alerts
-                    if (tickCount % 3 == 0) {
+                    // Live 15s ping to Windows server for real-time ntfy alerts (only once GPS lock exists)
+                    if (loc != null && tickCount % 3 == 0) {
                         val liveRes = transport.postLiveTelemetry(reading)
                         if (liveRes.isSuccess) {
                             lastServerSuccessMs = nowMs
@@ -176,6 +232,12 @@ class SensorRecorderService : Service(), SensorEventListener {
                     alerts.forEachIndexed { idx, alert ->
                         fireSafetyNotification(ALERT_NOTIF_BASE_ID + idx, alert.title, alert.message)
                     }
+                }
+                if (tickCount > 0 && tickCount % 60 == 0) {
+                    SyncWorker.enqueueWhenConnected(
+                        this@SensorRecorderService,
+                        settings.wifiOnlyBatchSync,
+                    )
                 }
                 tickCount += 1
             }
@@ -207,6 +269,7 @@ class SensorRecorderService : Service(), SensorEventListener {
         sensorManager.unregisterListener(this)
         runCatching { fusedLocation.removeLocationUpdates(locationCallback) }
         settings.recordingActive = false
+        _running.value = false
         SyncWorker.enqueueNow(this)
         serviceScope.cancel()
         super.onDestroy()
@@ -262,7 +325,10 @@ class SensorRecorderService : Service(), SensorEventListener {
         const val ACTION_STOP = "com.obd2spyware.app.STOP_CAPTURE"
         private const val CHANNEL_ID = "companion_capture_v2"
         private const val ALERT_CHANNEL_ID = "offline_safety_v2"
-        private const val NOTIF_ID = 4201
-        private const val ALERT_NOTIF_BASE_ID = 4300
+        private const val NOTIF_ID = 4101
+        private const val ALERT_NOTIF_BASE_ID = 4400
+
+        private val _running = MutableStateFlow(false)
+        val running: StateFlow<Boolean> = _running.asStateFlow()
     }
 }
