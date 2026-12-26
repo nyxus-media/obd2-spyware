@@ -8,11 +8,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
 import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
+import com.mazdafuel.advisor.MainActivity
+import com.mazdafuel.advisor.core.BannerChannelHealth
 import com.mazdafuel.advisor.core.BridgedAaMessage
 import com.mazdafuel.advisor.core.OfferEvalResult
 import com.mazdafuel.advisor.core.OfferEvaluator
@@ -22,6 +25,7 @@ object AndroidAutoBannerNotifier {
     const val CHANNEL_ID = "offer_advisor_aa_v2"
     const val NTFY_CHANNEL_ID = "ntfy_bridge_aa_v1"
     const val NOTIFICATION_ID = 4201
+    const val WATCHER_STOPPED_NOTIFICATION_ID = 4202
     const val EXTRA_NOTIFICATION_ID = "extra_notification_id"
     private const val ACTION_MARK_READ = "com.mazdafuel.advisor.ACTION_MARK_READ"
     private const val ACTION_REPLY = "com.mazdafuel.advisor.ACTION_REPLY"
@@ -92,6 +96,56 @@ object AndroidAutoBannerNotifier {
             messageText = message,
         )
 
+    fun postWatcherStoppedBanner(context: Context): Boolean {
+        val launchIntent = Intent(context, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val launchPending = PendingIntent.getActivity(
+            context,
+            WATCHER_STOPPED_NOTIFICATION_ID,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        return postMessageBanner(
+            context = context,
+            channelId = CHANNEL_ID,
+            notificationId = WATCHER_STOPPED_NOTIFICATION_ID,
+            senderName = "Offer Watcher",
+            senderKey = "offer_watcher_status",
+            messageText = "Offer Screen Watcher stopped (screen locked). Tap to restart.",
+            contentIntent = launchPending,
+        )
+    }
+
+    fun cancelWatcherStoppedBanner(context: Context) {
+        NotificationManagerCompat.from(context).cancel(WATCHER_STOPPED_NOTIFICATION_ID)
+    }
+
+    fun inspectChannelHealth(context: Context): BannerChannelHealth {
+        ensureChannel(context)
+        ensureNtfyChannel(context)
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notificationsEnabled = NotificationManagerCompat.from(context).areNotificationsEnabled()
+        val offerImp = nm.getNotificationChannel(CHANNEL_ID)?.importance ?: NotificationManager.IMPORTANCE_NONE
+        val ntfyImp = nm.getNotificationChannel(NTFY_CHANNEL_ID)?.importance ?: NotificationManager.IMPORTANCE_NONE
+        return BannerChannelHealth.evaluate(
+            notificationsEnabled = notificationsEnabled,
+            offerChannelId = CHANNEL_ID,
+            offerChannelImportance = offerImp,
+            ntfyChannelId = NTFY_CHANNEL_ID,
+            ntfyChannelImportance = ntfyImp,
+        )
+    }
+
+    fun channelSettingsIntent(context: Context, channelId: String?): Intent =
+        if (channelId != null) {
+            Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                .putExtra(Settings.EXTRA_CHANNEL_ID, channelId)
+        } else {
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        }
+
     fun postMessageBanner(
         context: Context,
         channelId: String,
@@ -100,6 +154,7 @@ object AndroidAutoBannerNotifier {
         senderKey: String,
         messageText: String,
         timestampMs: Long = System.currentTimeMillis(),
+        contentIntent: PendingIntent? = null,
     ): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -184,6 +239,9 @@ object AndroidAutoBannerNotifier {
             .addAction(markReadAction)
             .addAction(replyAction)
             .setAutoCancel(true)
+            .apply {
+                if (contentIntent != null) setContentIntent(contentIntent)
+            }
             .build()
 
         NotificationManagerCompat.from(context).notify(notificationId, notification)

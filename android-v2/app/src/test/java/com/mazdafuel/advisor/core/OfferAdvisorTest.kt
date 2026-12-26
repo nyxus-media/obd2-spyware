@@ -131,4 +131,34 @@ class OfferAdvisorTest {
         assertTrue(jsonText.contains("accessibility_node"))
         assertTrue(jsonText.contains("10.0"))
     }
+
+    @Test
+    fun `parser recovers missing decimal on OCR payout and strips leading non-ASCII pin glyph`() {
+        val droppedDecimal = OfferTextParser.parse(
+            listOf("Delivery Exclusive", "$3746", "30 min (11.9 mi) total", "\u00dc Corporate Dr, Stafford", "Accept"),
+        )
+        assertEquals(37.46, droppedDecimal.payoutUsd!!, 0.001)
+        assertEquals("Corporate Dr, Stafford", droppedDecimal.dropoffHint)
+
+        val threeDigitDropped = OfferTextParser.parse(
+            listOf("Delivery Exclusive", "$850", "15 min (4.0 mi) total", "\u1ee6 Corporate Dr, Stafford", "Accept"),
+        )
+        assertEquals(8.50, threeDigitDropped.payoutUsd!!, 0.001)
+        assertEquals("Corporate Dr, Stafford", threeDigitDropped.dropoffHint)
+
+        val implausible = OfferTextParser.parse(
+            listOf("Delivery Exclusive", "$99999", "15 min (4.0 mi) total", "Accept"),
+        )
+        assertEquals(null, implausible.payoutUsd)
+
+        val normalDecimal = OfferTextParser.parse(
+            listOf("Delivery Exclusive", "$37.46", "30 min (11.9 mi) total", "Accept"),
+        )
+        assertEquals(37.46, normalDecimal.payoutUsd!!, 0.001)
+
+        val normalLow = OfferTextParser.parse(
+            listOf("Delivery Exclusive", "$12.00", "15 min (4.0 mi) total", "Accept"),
+        )
+        assertEquals(12.00, normalLow.payoutUsd!!, 0.001)
+    }
 }

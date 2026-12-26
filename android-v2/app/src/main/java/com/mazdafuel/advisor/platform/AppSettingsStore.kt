@@ -20,14 +20,14 @@ class AppSettingsStore(context: Context) {
         set(value) = prefs.edit().putBoolean("wifi_only_batch_sync", value).apply()
 
     var shiftModeActive: Boolean
-        get() = prefs.getBoolean("shift_mode_active", false)
+        get() = prefs.getBoolean("shift_mode_active", true)
         set(value) = prefs.edit().putBoolean("shift_mode_active", value).apply()
 
     var tripCategory: TripCategory
         get() {
-            val raw = prefs.getString("trip_category", TripCategory.PERSONAL_ERRAND.name)
+            val raw = prefs.getString("trip_category", TripCategory.UBER_EATS_SHIFT.name)
             return runCatching { TripCategory.valueOf(raw ?: "") }
-                .getOrDefault(TripCategory.PERSONAL_ERRAND)
+                .getOrDefault(TripCategory.UBER_EATS_SHIFT)
         }
         set(value) = prefs.edit().putString("trip_category", value.name).apply()
 

@@ -42,6 +42,7 @@ data class OfferEvalResult(
 object OfferTextParser {
     private val FORMAT_CHARS_RE = Regex("""\p{Cf}+""")
     private val WS_RE = Regex("""\s+""")
+    private val LEADING_OCR_PIN_RE = Regex("""^[^\x00-\x7F]+\s+""")
     private val PAYOUT_RE = Regex("""\$\s*(\d+(?:\.\d{1,2})?)""")
     private val MILES_RE = Regex("""(\d+(?:\.\d+)?)\s*(?:mi|miles?)\b""", RegexOption.IGNORE_CASE)
     private val HOURS_MINUTES_RE = Regex(
@@ -121,9 +122,15 @@ object OfferTextParser {
             val text = cleaned[i]
             if (payoutUsd == null) {
                 val m = PAYOUT_RE.find(text)
-                val v = m?.groupValues?.getOrNull(1)?.toDoubleOrNull()
-                if (v != null && v > 0.0) {
-                    payoutUsd = kotlin.math.round(v * 100.0) / 100.0
+                val raw = m?.groupValues?.getOrNull(1)
+                var rawVal = raw?.toDoubleOrNull()
+                if (raw != null && rawVal != null) {
+                    if (!raw.contains('.') && raw.length >= 3 && rawVal >= 200.0) {
+                        rawVal /= 100.0
+                    }
+                    if (rawVal > 0.0 && rawVal <= 300.0) {
+                        payoutUsd = kotlin.math.round(rawVal * 100.0) / 100.0
+                    }
                 }
             }
             if (offerMiles == null) {
@@ -161,7 +168,7 @@ object OfferTextParser {
                         i++
                     }
                 }
-                dropoffHint = stitched
+                dropoffHint = LEADING_OCR_PIN_RE.replace(stitched, "").trim()
             }
             i++
         }

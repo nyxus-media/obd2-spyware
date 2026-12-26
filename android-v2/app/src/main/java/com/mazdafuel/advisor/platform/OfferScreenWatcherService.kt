@@ -53,9 +53,14 @@ class OfferScreenWatcherService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var textRecognizer: TextRecognizer? = null
+    @Volatile
+    private var userStopped = false
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
+            if (!userStopped) {
+                AndroidAutoBannerNotifier.postWatcherStoppedBanner(applicationContext)
+            }
             stopSelf()
         }
     }
@@ -67,6 +72,7 @@ class OfferScreenWatcherService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            userStopped = true
             stopSelf()
             return START_NOT_STICKY
         }
@@ -98,6 +104,8 @@ class OfferScreenWatcherService : Service() {
         }
 
         cleanupCaptureResources()
+        userStopped = false
+        AndroidAutoBannerNotifier.cancelWatcherStoppedBanner(applicationContext)
         mediaProjection = projection
         val thread = HandlerThread("OfferScreenWatcher").apply { start() }
         handlerThread = thread
@@ -137,6 +145,7 @@ class OfferScreenWatcherService : Service() {
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
 
         _running.value = true
+        Obd2WidgetProvider.requestUpdate(applicationContext)
         watchJob = serviceScope.launch {
             while (isActive) {
                 val policy = OfferFrameGate.thermalPolicyFor(powerManager.currentThermalStatus)
@@ -255,7 +264,9 @@ class OfferScreenWatcherService : Service() {
     }
 
     override fun onDestroy() {
+        userStopped = true
         _running.value = false
+        Obd2WidgetProvider.requestUpdate(applicationContext)
         cleanupCaptureResources()
         serviceScope.cancel()
         super.onDestroy()

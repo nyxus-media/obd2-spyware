@@ -205,4 +205,77 @@ class OfferScreenProcessorTest {
         assertEquals("SKIP", fallbackRes.eval.verdict)
         assertTrue(fallbackRes.eval.returnDeadheadMiles > 10.0)
     }
+
+    @Test
+    fun `slice 8 deduplicates real 6237-6239 OCR decimal drop and diacritic pin jitter`() = runTest {
+        val geocoder = FakeDropoffGeocoder { GeoPoint(38.474, -77.415) }
+        val processor = OfferScreenProcessor(geocoder = geocoder, dedupCooldownMs = 60_000L)
+
+        val frame6237 = listOf(
+            "Y? Delivery",
+            "95",
+            "Exclusive",
+            "$37.46",
+            "Guaranteed (incl. tip)",
+            "O 30 min (11.9 mi) total",
+            "Burger King (269 Garrisonvile Road)",
+            "\u1ee6 Corporate Dr, Stafford",
+            "Accept",
+            "X",
+        )
+        val frame6238 = listOf(
+            "95",
+            "Y? Delivery Exclusive",
+            "$3746",
+            "Guaranteed (incl. tip)",
+            "O 30 min (11.9 mi) total",
+            "Burger King (269 Garrisonville Road)",
+            "\u00dc Corporate Dr, Stafford",
+            "Accept",
+            "X",
+        )
+        val frame6239 = listOf(
+            "95",
+            "Y? Delivery Exclusive",
+            "$37.46",
+            "Guaranteed (incl. tip)",
+            ") 30 min (11.9 mi) total",
+            "Burger King (269 Garrisonville Road)",
+            "\u00dc Corporate Dr, Stafford",
+            "Accept",
+            "X",
+        )
+
+        val first = processor.processOcrFrame(frame6237, nowMs = 10_000L)
+        assertTrue("Expected Alert for frame 6237, got $first", first is OfferFrameDecision.Alert)
+        val alert = first as OfferFrameDecision.Alert
+        assertEquals(37.46, alert.eval.payoutUsd, 0.001)
+        assertEquals("Corporate Dr, Stafford", alert.capture.parsedDropoffHint)
+        assertEquals(1, geocoder.callCount)
+
+        val second = processor.processOcrFrame(frame6238, nowMs = 15_000L)
+        assertEquals(OfferFrameDecision.Ignored, second)
+        assertEquals(1, geocoder.callCount)
+
+        val third = processor.processOcrFrame(frame6239, nowMs = 17_000L)
+        assertEquals(OfferFrameDecision.Ignored, third)
+        assertEquals(1, geocoder.callCount)
+
+        // Leading single non-cardinal letter OCR pin jitter deduplicates; cardinal directions stay distinct.
+        val pinJitter = listOf(
+            "Delivery Exclusive",
+            "$37.46",
+            "30 min (11.9 mi) total",
+            "O Corporate Dr, Stafford",
+            "Accept",
+        )
+        assertEquals(OfferFrameDecision.Ignored, processor.processOcrFrame(pinJitter, nowMs = 18_000L))
+        assertEquals(1, geocoder.callCount)
+
+        val northMain = listOf("Exclusive", "$10.00", "15 min (5.0 mi) total", "N Main St", "Accept")
+        val southMain = listOf("Exclusive", "$10.00", "15 min (5.0 mi) total", "S Main St", "Accept")
+        assertTrue(processor.processOcrFrame(northMain, nowMs = 20_000L) is OfferFrameDecision.Alert)
+        assertTrue(processor.processOcrFrame(southMain, nowMs = 21_000L) is OfferFrameDecision.Alert)
+        assertEquals(3, geocoder.callCount)
+    }
 }

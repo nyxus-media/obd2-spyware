@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.mazdafuel.advisor.core.BannerChannelHealth
 import com.mazdafuel.advisor.core.BluetoothDevicePickerState
 import com.mazdafuel.advisor.core.DashboardResponse
 import com.mazdafuel.advisor.core.EfficiencyResponse
@@ -25,6 +26,7 @@ import com.mazdafuel.advisor.core.TripCategory
 import com.mazdafuel.advisor.core.TripDetailResponse
 import com.mazdafuel.advisor.core.TripsResponse
 import com.mazdafuel.advisor.platform.AndroidAutoBannerNotifier
+import com.mazdafuel.advisor.platform.Obd2WidgetProvider
 import com.mazdafuel.advisor.platform.OfferScreenWatcherService
 import com.mazdafuel.advisor.platform.AppDatabase
 import com.mazdafuel.advisor.platform.AppSettingsStore
@@ -77,6 +79,7 @@ data class MainUiState(
     val mirrorNtfyToAndroidAuto: Boolean = true,
     val mirrorNtfyOnlyInCar: Boolean = true,
     val offerScreenWatcherActive: Boolean = false,
+    val bannerChannelHealth: BannerChannelHealth? = null,
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -140,6 +143,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         refreshAll()
         refreshPairedObdDevices()
+        refreshBannerChannelHealth()
+    }
+
+    fun refreshBannerChannelHealth() {
+        val health = AndroidAutoBannerNotifier.inspectChannelHealth(ctx)
+        _ui.update { it.copy(bannerChannelHealth = health) }
+    }
+
+    fun refreshSettingsFromStore() {
+        _ui.update {
+            it.copy(
+                shiftModeActive = settings.shiftModeActive,
+                tripCategory = settings.tripCategory,
+            )
+        }
     }
 
     fun refreshPairedObdDevices(expandList: Boolean = false) {
@@ -212,6 +230,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val nextCategory = if (active) TripCategory.UBER_EATS_SHIFT else TripCategory.PERSONAL_ERRAND
         settings.tripCategory = nextCategory
         _ui.update { it.copy(shiftModeActive = active, tripCategory = nextCategory) }
+        Obd2WidgetProvider.requestUpdate(ctx)
     }
 
     fun setTripCategory(category: TripCategory) {
@@ -219,6 +238,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val shift = category == TripCategory.UBER_EATS_SHIFT
         settings.shiftModeActive = shift
         _ui.update { it.copy(tripCategory = category, shiftModeActive = shift) }
+        Obd2WidgetProvider.requestUpdate(ctx)
     }
 
     fun toggleRecording() {
@@ -477,11 +497,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun sendTestAndroidAutoBanner() {
+        refreshBannerChannelHealth()
         val posted = AndroidAutoBannerNotifier.postTestBanner(ctx)
-        if (posted) {
-            toast("Sent Android Auto MessagingStyle test banner")
-        } else {
+        if (!posted) {
             toast("Notification permission required to post Android Auto banner")
+        } else if (_ui.value.bannerChannelHealth?.offerChannel?.isHealthy == false) {
+            toast("Banner posted, but Pop on screen is OFF for Offer Advisor channel")
+        } else {
+            toast("Sent Android Auto MessagingStyle test banner")
         }
     }
 

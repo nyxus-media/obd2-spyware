@@ -1,6 +1,8 @@
 package com.mazdafuel.advisor.core
 
+import java.text.Normalizer
 import java.time.Instant
+import java.util.Locale
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -46,6 +48,15 @@ class OfferScreenProcessor(
 ) {
     private val seenOffers = LinkedHashMap<String, Long>()
 
+    internal fun normalizeHintForDedup(hint: String?): String {
+        val decomposed = Normalizer.normalize(hint.orEmpty(), Normalizer.Form.NFD)
+        val stripped = DIACRITIC_RE.replace(decomposed, "")
+            .lowercase(Locale.US)
+            .replace(NON_ALNUM_RE, " ")
+            .trim()
+        return LEADING_SINGLE_PIN_LETTER_RE.replace(stripped, "")
+    }
+
     suspend fun processOcrFrame(lines: List<String>, nowMs: Long): OfferFrameDecision {
         if (!OfferTextParser.looksLikeOffer(lines)) return OfferFrameDecision.Ignored
         val parsed = OfferTextParser.parse(lines)
@@ -53,7 +64,7 @@ class OfferScreenProcessor(
         val miles = parsed.offerMiles ?: return OfferFrameDecision.Ignored
 
         val hint = parsed.dropoffHint
-        val sig = "$payout|$miles|${hint.orEmpty().lowercase()}"
+        val sig = "${"%.2f".format(Locale.US, payout)}|${"%.2f".format(Locale.US, miles)}|${normalizeHintForDedup(hint)}"
         val lastSeen = seenOffers[sig]
         if (lastSeen != null && (nowMs - lastSeen) < dedupCooldownMs) {
             return OfferFrameDecision.Ignored
@@ -118,5 +129,11 @@ class OfferScreenProcessor(
             capture = capture,
             geocodeUsed = geo != null,
         )
+    }
+
+    companion object {
+        private val DIACRITIC_RE = Regex("""\p{Mn}+""")
+        private val NON_ALNUM_RE = Regex("""[^a-z0-9]+""")
+        private val LEADING_SINGLE_PIN_LETTER_RE = Regex("""^(?![nsew]\b)[a-z]\s+(?=[a-z])""")
     }
 }

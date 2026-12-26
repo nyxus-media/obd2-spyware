@@ -129,6 +129,7 @@ class SensorRecorderService : Service(), SensorEventListener {
         }
         settings.recordingActive = true
         _running.value = true
+        Obd2WidgetProvider.requestUpdate(applicationContext)
 
         sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)?.let { accel ->
             sensorManager.registerListener(this, accel, SensorManager.SENSOR_DELAY_GAME)
@@ -270,6 +271,7 @@ class SensorRecorderService : Service(), SensorEventListener {
         runCatching { fusedLocation.removeLocationUpdates(locationCallback) }
         settings.recordingActive = false
         _running.value = false
+        Obd2WidgetProvider.requestUpdate(applicationContext)
         SyncWorker.enqueueNow(this)
         serviceScope.cancel()
         super.onDestroy()

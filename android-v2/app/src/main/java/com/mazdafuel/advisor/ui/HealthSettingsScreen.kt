@@ -37,6 +37,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.mazdafuel.advisor.platform.AndroidAutoBannerNotifier
 import com.mazdafuel.advisor.platform.PairedObdDevice
 
 @Composable
@@ -238,6 +239,52 @@ fun HealthSettingsScreen(
                     "Reads live offer cards on-device via ML Kit OCR and posts Central Park $/mi Android Auto banners.",
                     style = MaterialTheme.typography.bodySmall,
                 )
+                val channelHealth = state.bannerChannelHealth
+                if (channelHealth != null && channelHealth.hasIssue) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (!channelHealth.notificationsEnabled) {
+                                Text(
+                                    "App notifications are turned off. Android Auto banners cannot appear until notifications are enabled.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                )
+                                Button(
+                                    onClick = {
+                                        ctx.startActivity(AndroidAutoBannerNotifier.channelSettingsIntent(ctx, null))
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text("Open App Notification Settings")
+                                }
+                            } else {
+                                Text(
+                                    "Pop on screen is off for: ${channelHealth.degradedChannels.joinToString { it.label }}. Android Auto suppresses heads-up banners unless Pop on screen is enabled.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                )
+                                channelHealth.degradedChannels.forEach { ch ->
+                                    Button(
+                                        onClick = {
+                                            ctx.startActivity(
+                                                AndroidAutoBannerNotifier.channelSettingsIntent(ctx, ch.channelId),
+                                            )
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text("Fix ${ch.label} Settings")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 OutlinedButton(
                     onClick = onSendTestAaBanner,
                     modifier = Modifier.fillMaxWidth(),
