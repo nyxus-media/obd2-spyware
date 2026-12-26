@@ -43,10 +43,6 @@ class AppSettingsStore(context: Context) {
         get() = prefs.getString("obd_device_name", "") ?: ""
         set(value) = prefs.edit().putString("obd_device_name", value.trim()).apply()
 
-    var passiveOfferCaptureEnabled: Boolean
-        get() = prefs.getBoolean("passive_offer_capture_enabled", true)
-        set(value) = prefs.edit().putBoolean("passive_offer_capture_enabled", value).apply()
-
     var mirrorNtfyToAndroidAuto: Boolean
         get() = prefs.getBoolean("mirror_ntfy_to_android_auto", true)
         set(value) = prefs.edit().putBoolean("mirror_ntfy_to_android_auto", value).apply()

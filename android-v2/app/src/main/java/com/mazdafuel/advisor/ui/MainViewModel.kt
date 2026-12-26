@@ -74,7 +74,6 @@ data class MainUiState(
     val isSubmittingRefuel: Boolean = false,
     val refuelDraft: RefuelDraft = RefuelDraft(),
     val refuelValidationError: String? = null,
-    val passiveOfferCaptureEnabled: Boolean = true,
     val mirrorNtfyToAndroidAuto: Boolean = true,
     val mirrorNtfyOnlyInCar: Boolean = true,
     val offerScreenWatcherActive: Boolean = false,
@@ -110,7 +109,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             obdDeviceAddress = settings.obdDeviceAddress,
             obdDeviceListExpanded = BluetoothDevicePickerState.initial(settings.obdDeviceAddress).isExpanded,
             refuelDraft = refuelDraftCache.load(),
-            passiveOfferCaptureEnabled = settings.passiveOfferCaptureEnabled,
             mirrorNtfyToAndroidAuto = settings.mirrorNtfyToAndroidAuto,
             mirrorNtfyOnlyInCar = settings.mirrorNtfyOnlyInCar,
         )
@@ -464,12 +462,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 },
             )
         }
-    }
-
-    fun setPassiveOfferCapture(enabled: Boolean) {
-        settings.passiveOfferCaptureEnabled = enabled
-        _ui.update { it.copy(passiveOfferCaptureEnabled = enabled) }
-        toast(if (enabled) "Passive offer capture enabled" else "Passive offer capture paused")
     }
 
     fun setMirrorNtfyToAndroidAuto(enabled: Boolean) {

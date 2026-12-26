@@ -48,7 +48,6 @@ fun HealthSettingsScreen(
     onToggleObdDeviceList: () -> Unit = {},
     onSelectObdDevice: (PairedObdDevice) -> Unit = {},
     onProbePids: () -> Unit = {},
-    onTogglePassiveOfferCapture: (Boolean) -> Unit = {},
     onToggleMirrorNtfy: (Boolean) -> Unit = {},
     onToggleMirrorNtfyOnlyInCar: (Boolean) -> Unit = {},
     onToggleOfferScreenWatcher: () -> Unit = {},
@@ -205,17 +204,6 @@ fun HealthSettingsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Passive Offer Capture (Read-Only)")
-                    Switch(
-                        checked = state.passiveOfferCaptureEnabled,
-                        onCheckedChange = onTogglePassiveOfferCapture,
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
                     Text("Mirror ntfy to Android Auto")
                     Switch(
                         checked = state.mirrorNtfyToAndroidAuto,
@@ -233,12 +221,6 @@ fun HealthSettingsScreen(
                         enabled = state.mirrorNtfyToAndroidAuto,
                         onCheckedChange = onToggleMirrorNtfyOnlyInCar,
                     )
-                }
-                OutlinedButton(
-                    onClick = { ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("Enable Offer Capture Accessibility")
                 }
                 Button(
                     onClick = onToggleOfferScreenWatcher,

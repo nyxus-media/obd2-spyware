@@ -172,7 +172,6 @@ private fun MazdaFuelAdvisorApp(vm: MainViewModel = viewModel()) {
                     onToggleObdDeviceList = vm::toggleObdDeviceListExpanded,
                     onSelectObdDevice = vm::selectObdDevice,
                     onProbePids = vm::probeMazda3Pids,
-                    onTogglePassiveOfferCapture = vm::setPassiveOfferCapture,
                     onToggleMirrorNtfy = vm::setMirrorNtfyToAndroidAuto,
                     onToggleMirrorNtfyOnlyInCar = vm::setMirrorNtfyOnlyInCar,
                     onToggleOfferScreenWatcher = {

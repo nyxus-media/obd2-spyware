@@ -2,6 +2,4 @@
 <resources>
     <string name="app_name">obd2 spyware</string>
     <string name="notification_listener_label">obd2 spyware (Uber Driver Events)</string>
-    <string name="offer_accessibility_label">obd2 spyware (Read-Only Offer Capture)</string>
-    <string name="offer_accessibility_description">Passively reads Uber Driver offer card text to compute round-trip $/mi back to Central Park. Does not tap or automate UI.</string>
 </resources>

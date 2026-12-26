@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -25,14 +26,19 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -67,6 +73,7 @@ private enum class DashboardSubTab(val label: String) {
     FILL_UPS("Fill-Ups"),
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DashboardScreen(
     state: MainUiState,
@@ -82,55 +89,85 @@ fun DashboardScreen(
         mutableStateOf(DashboardUiStateHelper.defaultExpandedSections(warnings))
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+    PullToRefreshBox(
+        isRefreshing = state.isLoading,
+        onRefresh = onRefresh,
+        modifier = Modifier.fillMaxSize(),
     ) {
-        // Header + compact actions
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(
-                "Dashboard",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedButton(onClick = onRefresh, enabled = !state.isLoading) {
-                    Text(if (state.isLoading) "Loading..." else "Refresh")
-                }
-                OutlinedButton(onClick = onSyncSheets, enabled = !state.isSyncingSheet) {
-                    Text(if (state.isSyncingSheet) "Syncing..." else "Sync")
-                }
-                if (!dashboard?.spreadsheetUrl.isNullOrBlank()) {
-                    OutlinedButton(
-                        onClick = {
-                            ctx.startActivity(
-                                Intent(Intent.ACTION_VIEW, Uri.parse(dashboard!!.spreadsheetUrl)),
+            // Header + compact actions
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Dashboard",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = onRefresh, enabled = !state.isLoading) {
+                        if (state.isLoading) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
                             )
-                        },
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Refresh Dashboard",
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onSyncSheets,
+                        enabled = !state.isSyncingSheet,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     ) {
-                        Text("Sheets")
+                        Text(
+                            if (state.isSyncingSheet) "Syncing..." else "Sync",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                    if (!dashboard?.spreadsheetUrl.isNullOrBlank()) {
+                        OutlinedButton(
+                            onClick = {
+                                ctx.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(dashboard!!.spreadsheetUrl)),
+                                )
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text("Sheets", maxLines = 1, softWrap = false)
+                        }
                     }
                 }
             }
-        }
 
-        if (dashboard == null) {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    "Tap Refresh after connecting to your PC server to load your Dashboard.",
-                    modifier = Modifier.padding(16.dp),
-                    style = MaterialTheme.typography.bodyMedium,
-                )
+            if (dashboard == null) {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        "Pull down or tap Refresh after connecting to your PC server to load your Dashboard.",
+                        modifier = Modifier.padding(16.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+                return@Column
             }
-            return@Column
-        }
 
         // Dedicated Warnings Accordion (above everything else)
         WarningsAccordionSection(
@@ -197,6 +234,7 @@ fun DashboardScreen(
         }
 
         Spacer(Modifier.height(12.dp))
+        }
     }
 }
 
@@ -337,13 +375,20 @@ private fun SpeedBandCarousel(bands: List<DashboardSpeedBandDto>) {
         }
     }
 
+    val pagerHeight = (bands.size * 38 + 20).dp
     HorizontalPager(
         state = pagerState,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(pagerHeight),
+        verticalAlignment = Alignment.Top,
     ) { page ->
         if (page == 0) {
             val maxMiles = bands.maxOfOrNull { it.miles }?.coerceAtLeast(1.0) ?: 1.0
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 bands.forEach { b ->
                     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Row(
@@ -375,7 +420,10 @@ private fun SpeedBandCarousel(bands: List<DashboardSpeedBandDto>) {
                 Color(0xFF8B5CF6),
             )
             val totalMiles = bands.sumOf { it.miles }.coerceAtLeast(1.0)
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
