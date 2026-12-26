@@ -346,6 +346,7 @@ data class RefuelComparisonDto(
     @SerialName("cost_delta_usd") val costDeltaUsd: Double? = null,
     @SerialName("implied_calibration_factor") val impliedCalibrationFactor: Double? = null,
     @SerialName("coverage_status") val coverageStatus: String = "No OBD2",
+    @SerialName("distance_source") val distanceSource: String = "none",
 )
 
 @Serializable
@@ -356,6 +357,110 @@ data class OpenTankObdSummaryDto(
     @SerialName("obd_raw_maf_gallons") val obdRawMafGallons: Double = 0.0,
     @SerialName("obd_cal_maf_gallons") val obdCalMafGallons: Double = 0.0,
     @SerialName("obd_mpg") val obdMpg: Double? = null,
+    @SerialName("distance_source") val distanceSource: String = "none",
+    @SerialName("anchor_odometer_miles") val anchorOdometerMiles: Double? = null,
+    @SerialName("latest_odometer_miles") val latestOdometerMiles: Double? = null,
+    @SerialName("unlogged_refuel_detected") val unloggedRefuelDetected: Boolean = false,
+    @SerialName("unlogged_refuel_utc") val unloggedRefuelUtc: String? = null,
+    val warning: String? = null,
+)
+
+@Serializable
+data class DashboardSpeedBandDto(
+    val key: String = "",
+    val label: String = "",
+    val miles: Double = 0.0,
+    val gallons: Double = 0.0,
+    val mpg: Double? = null,
+    val minutes: Double = 0.0,
+)
+
+@Serializable
+data class DashboardCategoryDto(
+    val key: String = "",
+    val label: String = "",
+    val trips: Int = 0,
+    val miles: Double = 0.0,
+    val gallons: Double = 0.0,
+    val mpg: Double? = null,
+    @SerialName("idle_gallons") val idleGallons: Double = 0.0,
+    @SerialName("cold_start_gallons") val coldStartGallons: Double = 0.0,
+)
+
+@Serializable
+data class DashboardHealthStatusDto(
+    @SerialName("active_anomaly_count") val activeAnomalyCount: Int = 0,
+    @SerialName("is_all_clear") val isAllClear: Boolean = true,
+    @SerialName("summary_label") val summaryLabel: String = "All clear",
+    @SerialName("anomaly_titles") val anomalyTitles: List<String> = emptyList(),
+)
+
+@Serializable
+data class DashboardFuelEfficiencyDto(
+    val days: Int = 30,
+    val totals: EfficiencyTotalsDto = EfficiencyTotalsDto(),
+    @SerialName("rolling_tank_mpg") val rollingTankMpg: Double = 26.0,
+    val calibration: CalibrationDto = CalibrationDto(),
+    @SerialName("by_speed_band") val bySpeedBand: List<DashboardSpeedBandDto> = emptyList(),
+    @SerialName("by_category") val byCategory: List<DashboardCategoryDto> = emptyList(),
+    @SerialName("health_status") val healthStatus: DashboardHealthStatusDto = DashboardHealthStatusDto(),
+)
+
+@Serializable
+data class DashboardUberWeekDto(
+    @SerialName("week_start_local") val weekStartLocal: String = "",
+    @SerialName("week_end_local") val weekEndLocal: String = "",
+    @SerialName("delivery_count") val deliveryCount: Int = 0,
+    @SerialName("shift_count") val shiftCount: Int = 0,
+    @SerialName("active_hours") val activeHours: Double = 0.0,
+    @SerialName("gross_earnings_usd") val grossEarningsUsd: Double = 0.0,
+    @SerialName("base_fare_usd") val baseFareUsd: Double = 0.0,
+    @SerialName("tip_usd") val tipUsd: Double = 0.0,
+    @SerialName("oip_insurance_usd") val oipInsuranceUsd: Double = 0.0,
+    @SerialName("delivery_miles") val deliveryMiles: Double? = null,
+    @SerialName("bookend_miles") val bookendMiles: Double? = null,
+    @SerialName("net_fuel_cost_usd") val netFuelCostUsd: Double? = null,
+    @SerialName("cash_flow_net_usd") val cashFlowNetUsd: Double = 0.0,
+    @SerialName("cash_flow_net_per_hr") val cashFlowNetPerHr: Double = 0.0,
+    @SerialName("economic_net_usd") val economicNetUsd: Double? = null,
+    @SerialName("irs_mileage_deduction_usd") val irsMileageDeductionUsd: Double? = null,
+    @SerialName("estimated_tax_reserve_usd") val estimatedTaxReserveUsd: Double? = null,
+    @SerialName("data_status") val dataStatus: String = "",
+)
+
+@Serializable
+data class DashboardTripDto(
+    @SerialName("start_utc") val startUtc: String = "",
+    @SerialName("end_utc") val endUtc: String = "",
+    @SerialName("duration_minutes") val durationMinutes: Double = 0.0,
+    @SerialName("trip_category") val tripCategory: String = "",
+    @SerialName("category_label") val categoryLabel: String = "",
+    val destination: String = "",
+    @SerialName("distance_miles") val distanceMiles: Double = 0.0,
+    @SerialName("fuel_gallons") val fuelGallons: Double = 0.0,
+    val mpg: Double? = null,
+    @SerialName("idle_gallons") val idleGallons: Double = 0.0,
+    @SerialName("idle_minutes") val idleMinutes: Double = 0.0,
+    @SerialName("restart_count") val restartCount: Int = 0,
+    @SerialName("weather_temp_c") val weatherTempC: Double? = null,
+)
+
+@Serializable
+data class DashboardRefuelHistoryDto(
+    @SerialName("open_tank") val openTank: OpenTankObdSummaryDto = OpenTankObdSummaryDto(),
+    @SerialName("last_odometer") val lastOdometer: Double? = null,
+    @SerialName("recent_refuels") val recentRefuels: List<RefuelComparisonDto> = emptyList(),
+)
+
+@Serializable
+data class DashboardResponse(
+    @SerialName("generated_at_utc") val generatedAtUtc: String = "",
+    @SerialName("sheets_configured") val sheetsConfigured: Boolean = false,
+    @SerialName("spreadsheet_url") val spreadsheetUrl: String = "",
+    @SerialName("fuel_efficiency") val fuelEfficiency: DashboardFuelEfficiencyDto = DashboardFuelEfficiencyDto(),
+    @SerialName("uber_eats_weeks") val uberEatsWeeks: List<DashboardUberWeekDto> = emptyList(),
+    @SerialName("recent_trips") val recentTrips: List<DashboardTripDto> = emptyList(),
+    @SerialName("refuel_history") val refuelHistory: DashboardRefuelHistoryDto = DashboardRefuelHistoryDto(),
 )
 
 @Serializable

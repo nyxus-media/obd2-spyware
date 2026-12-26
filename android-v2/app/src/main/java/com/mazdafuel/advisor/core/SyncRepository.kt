@@ -36,6 +36,8 @@ interface ApiTransport {
         Result.success(RefuelEntryResponseDto())
     suspend fun getRefuelSummary(): Result<RefuelSummaryResponseDto> =
         Result.success(RefuelSummaryResponseDto())
+    suspend fun getDashboard(days: Int = 30): Result<DashboardResponse> =
+        Result.success(DashboardResponse())
 }
 
 data class SyncFlushResult(

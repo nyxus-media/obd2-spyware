@@ -6,6 +6,8 @@ import android.net.Uri
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.mazdafuel.advisor.core.BluetoothDevicePickerState
+import com.mazdafuel.advisor.core.DashboardResponse
 import com.mazdafuel.advisor.core.EfficiencyResponse
 import com.mazdafuel.advisor.core.HealthResponse
 import com.mazdafuel.advisor.core.ObdSnapshot
@@ -16,8 +18,8 @@ import com.mazdafuel.advisor.core.RefuelDraftCache
 import com.mazdafuel.advisor.core.RefuelEntryResponseDto
 import com.mazdafuel.advisor.core.RefuelSubmissionCoordinator
 import com.mazdafuel.advisor.core.RefuelSubmitOutcome
+import com.mazdafuel.advisor.core.RefuelSummaryCoordinator
 import com.mazdafuel.advisor.core.RefuelSummaryResponseDto
-import com.mazdafuel.advisor.core.SheetPreviewResponse
 import com.mazdafuel.advisor.core.SyncRepository
 import com.mazdafuel.advisor.core.TripCategory
 import com.mazdafuel.advisor.core.TripDetailResponse
@@ -62,10 +64,10 @@ data class MainUiState(
     val obdDeviceName: String = "",
     val obdDeviceAddress: String = "",
     val pairedObdDevices: List<PairedObdDevice> = emptyList(),
+    val obdDeviceListExpanded: Boolean = true,
     val pidProbeResults: List<PidProbeResult> = emptyList(),
     val isProbingPids: Boolean = false,
-    val sheetPreview: SheetPreviewResponse? = null,
-    val selectedSheetTab: String? = null,
+    val dashboard: DashboardResponse? = null,
     val isSyncingSheet: Boolean = false,
     val refuelSummary: RefuelSummaryResponseDto? = null,
     val lastSubmittedRefuel: RefuelEntryResponseDto? = null,
@@ -91,6 +93,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         enqueueOffline = { store.enqueueRefuel(it) },
         draftCache = refuelDraftCache,
     )
+    private val refuelSummaryCoordinator = RefuelSummaryCoordinator(
+        syncRepository = syncRepo,
+        transport = transport,
+    )
 
     private val _ui = MutableStateFlow(
         MainUiState(
@@ -102,6 +108,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             recordingActive = SensorRecorderService.running.value,
             obdDeviceName = settings.obdDeviceName,
             obdDeviceAddress = settings.obdDeviceAddress,
+            obdDeviceListExpanded = BluetoothDevicePickerState.initial(settings.obdDeviceAddress).isExpanded,
             refuelDraft = refuelDraftCache.load(),
             passiveOfferCaptureEnabled = settings.passiveOfferCaptureEnabled,
             mirrorNtfyToAndroidAuto = settings.mirrorNtfyToAndroidAuto,
@@ -137,7 +144,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshPairedObdDevices()
     }
 
-    fun refreshPairedObdDevices() {
+    fun refreshPairedObdDevices(expandList: Boolean = false) {
         val devices = vlinker.listPairedDevices()
         if (settings.obdDeviceAddress.isBlank()) {
             val auto = devices.firstOrNull { it.name.contains("vlinker", ignoreCase = true) }
@@ -147,10 +154,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         _ui.update {
+            val nextExpanded = if (expandList) {
+                BluetoothDevicePickerState(it.obdDeviceListExpanded).onScanPaired().isExpanded
+            } else {
+                BluetoothDevicePickerState.initial(settings.obdDeviceAddress).isExpanded
+            }
             it.copy(
                 pairedObdDevices = devices,
                 obdDeviceAddress = settings.obdDeviceAddress,
                 obdDeviceName = settings.obdDeviceName,
+                obdDeviceListExpanded = nextExpanded,
+            )
+        }
+    }
+
+    fun toggleObdDeviceListExpanded() {
+        _ui.update {
+            it.copy(
+                obdDeviceListExpanded = BluetoothDevicePickerState(it.obdDeviceListExpanded).onToggle().isExpanded,
             )
         }
     }
@@ -162,6 +183,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 obdDeviceAddress = device.address,
                 obdDeviceName = device.name,
+                obdDeviceListExpanded = BluetoothDevicePickerState(it.obdDeviceListExpanded).onSelectDevice().isExpanded,
             )
         }
         toast("Selected OBD adapter: ${device.name}")
@@ -267,7 +289,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val ov = ovResult.getOrNull()
             val obd = ov?.let(ObdSnapshot::fromOverview)
             val hl = transport.getHealth(days = 30).getOrNull()
-            val sheet = transport.getSheetPreview(tab = _ui.value.selectedSheetTab).getOrNull()
+            val dash = transport.getDashboard(days = 30).getOrNull()
             val refuelSum = transport.getRefuelSummary().getOrNull()
 
             _ui.update {
@@ -275,7 +297,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     overview = ov ?: it.overview,
                     obdSnapshot = obd ?: it.obdSnapshot,
                     health = hl ?: it.health,
-                    sheetPreview = sheet ?: it.sheetPreview,
+                    dashboard = dash ?: it.dashboard,
                     refuelSummary = refuelSum ?: it.refuelSummary,
                     isLoading = false,
                 )
@@ -286,23 +308,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun loadSheetPreview(tab: String? = _ui.value.selectedSheetTab) {
-        _ui.update { it.copy(selectedSheetTab = tab, isLoading = true) }
+    fun loadDashboard(days: Int = 30) {
+        _ui.update { it.copy(isLoading = true) }
         viewModelScope.launch {
-            val res = transport.getSheetPreview(tab = tab)
+            val res = transport.getDashboard(days = days)
             res.fold(
-                onSuccess = { preview ->
-                    _ui.update {
-                        it.copy(
-                            sheetPreview = preview,
-                            selectedSheetTab = preview.activeTab.ifBlank { tab },
-                            isLoading = false,
-                        )
-                    }
+                onSuccess = { dash ->
+                    _ui.update { it.copy(dashboard = dash, isLoading = false) }
                 },
                 onFailure = { err ->
                     _ui.update { it.copy(isLoading = false) }
-                    toast("Sheet load failed: ${err.message ?: err.javaClass.simpleName}")
+                    toast("Dashboard load failed: ${err.message ?: err.javaClass.simpleName}")
                 },
             )
         }
@@ -317,7 +333,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _ui.update { it.copy(isSyncingSheet = false) }
                     if (ack.synced) {
                         toast("Synced ${ack.tripsSynced} trips to Google Sheets")
-                        loadSheetPreview()
+                        loadDashboard()
                     } else {
                         toast("Google Sheets not configured on server")
                     }
@@ -332,8 +348,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun loadRefuelSummary() {
         viewModelScope.launch {
-            val res = transport.getRefuelSummary()
-            res.onSuccess { summary ->
+            val outcome = refuelSummaryCoordinator.loadSummary(isOnWifi = SyncWorker.isOnWifi(ctx))
+            _ui.update { it.copy(pendingQueueCount = outcome.remainingPendingCount) }
+            outcome.summaryResult.onSuccess { summary ->
                 _ui.update { it.copy(refuelSummary = summary) }
             }
         }
@@ -384,7 +401,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     toast(msg)
                     loadRefuelSummary()
-                    loadSheetPreview()
+                    loadDashboard()
                 }
                 is RefuelSubmitOutcome.QueuedOffline -> {
                     SyncWorker.enqueueWhenConnected(ctx, settings.wifiOnlyBatchSync)

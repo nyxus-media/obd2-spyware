@@ -14,10 +14,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.HealthAndSafety
 import androidx.compose.material.icons.filled.LocalGasStation
-import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -36,11 +36,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.mazdafuel.advisor.ui.DashboardScreen
 import com.mazdafuel.advisor.ui.HealthSettingsScreen
 import com.mazdafuel.advisor.ui.MainViewModel
 import com.mazdafuel.advisor.ui.OverviewScreen
 import com.mazdafuel.advisor.ui.RefuelScreen
-import com.mazdafuel.advisor.ui.SheetWrapperScreen
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -128,10 +128,10 @@ private fun MazdaFuelAdvisorApp(vm: MainViewModel = viewModel()) {
                     selected = selectedTab == 2,
                     onClick = {
                         selectedTab = 2
-                        vm.loadSheetPreview()
+                        vm.loadDashboard()
                     },
-                    icon = { Icon(Icons.Default.TableChart, contentDescription = null) },
-                    label = { Text("Sheet") },
+                    icon = { Icon(Icons.Default.Dashboard, contentDescription = null) },
+                    label = { Text("Dashboard") },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 3,
@@ -159,17 +159,17 @@ private fun MazdaFuelAdvisorApp(vm: MainViewModel = viewModel()) {
                     onSubmitRefuel = vm::submitRefuel,
                     onRefreshSummary = vm::loadRefuelSummary,
                 )
-                2 -> SheetWrapperScreen(
+                2 -> DashboardScreen(
                     state = state,
-                    onSelectTab = { tab -> vm.loadSheetPreview(tab) },
-                    onRefreshPreview = { vm.loadSheetPreview() },
+                    onRefresh = { vm.loadDashboard() },
                     onSyncSheets = vm::syncObdSheets,
                 )
                 3 -> HealthSettingsScreen(
                     state = state,
                     onSaveConfig = vm::updateServerConfig,
                     onPickTimelineJson = { timelinePicker.launch(arrayOf("application/json", "*/*")) },
-                    onRefreshObdDevices = vm::refreshPairedObdDevices,
+                    onRefreshObdDevices = { vm.refreshPairedObdDevices(expandList = true) },
+                    onToggleObdDeviceList = vm::toggleObdDeviceListExpanded,
                     onSelectObdDevice = vm::selectObdDevice,
                     onProbePids = vm::probeMazda3Pids,
                     onTogglePassiveOfferCapture = vm::setPassiveOfferCapture,

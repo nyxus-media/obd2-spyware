@@ -207,6 +207,7 @@ async def enrich_trip(
     elevation_provider: ElevationProvider,
     weather_provider: WeatherProvider,
     station_or_grid: str = "default_grid",
+    reverse_geocoder: Any | None = None,
 ) -> TripEnrichmentResult:
     """Enrich a completed trip with cached USGS 3DEP elevation climb and hourly weather."""
     sorted_tel = sorted(telemetry, key=lambda r: r.timestamp)
@@ -323,6 +324,16 @@ async def enrich_trip(
                 wx_fetched += 1
                 if hr == primary_hour:
                     wx = fetched_wx
+
+    if reverse_geocoder is not None and sorted_tel:
+        end_pt = sorted_tel[-1]
+        if (end_pt.lat != 0.0 or end_pt.lon != 0.0) and store.get_cached_geocode(end_pt.lat, end_pt.lon) is None:
+            try:
+                geo = await reverse_geocoder.reverse_geocode(end_pt.lat, end_pt.lon)
+                if geo is not None:
+                    store.upsert_cached_geocode(end_pt.lat, end_pt.lon, geo)
+            except Exception:
+                pass
 
     return TripEnrichmentResult(
         trip_start_utc=ensure_utc(trip_start_utc),

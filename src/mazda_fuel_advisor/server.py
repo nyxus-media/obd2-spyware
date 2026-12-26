@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from mazda_fuel_advisor.analytics_queries import (
     _compute_trips_and_calibration,
+    build_dashboard_payload,
     build_efficiency_breakdown,
     build_overview_payload,
     build_refuel_summary_payload,
@@ -48,6 +49,7 @@ from mazda_fuel_advisor.models import (
     ensure_utc,
 )
 from mazda_fuel_advisor.offer_advisor import evaluate_contextual_offer, query_nearby_area_stats
+from mazda_fuel_advisor.order_tagging import NominatimReverseGeocoderAdapter, ReverseGeocoder
 from mazda_fuel_advisor.notifier import (
     Notifier,
     NtfyNotifier,
@@ -231,6 +233,7 @@ def create_app(
     obd_sheets_sync: ObdTelemetrySheetsSyncAdapter | None = None,
     refuel_sync: RefuelSyncAdapter | None = None,
     shift_end_provider: Callable[[datetime], datetime | None] | None = None,
+    reverse_geocoder: ReverseGeocoder | None = None,
 ) -> FastAPI:
     """Create configured FastAPI application for telemetry ingestion."""
     app = FastAPI(title="obd2 spyware", version="0.3.0")
@@ -624,6 +627,7 @@ def create_app(
             store=store,
             elevation_provider=elev_adapter,
             weather_provider=wx_adapter,
+            reverse_geocoder=reverse_geocoder,
         )
         return res.model_dump(mode="json")
 
@@ -702,6 +706,18 @@ def create_app(
         max_rows: int = 60,
     ) -> dict[str, Any]:
         return obd_sync.read_tab_preview(tab_name=tab, max_rows=max_rows)
+
+    @app.get("/api/v1/dashboard", dependencies=[Depends(verify_api_key)])
+    async def api_dashboard(days: int = 30) -> dict[str, Any]:
+        return build_dashboard_payload(
+            store=store,
+            config=config,
+            days=days,
+            home_geofence=home_geofence,
+            as_of=clock(),
+            spreadsheet_url=obd_sync.spreadsheet_url,
+            sheets_configured=obd_sync.is_configured,
+        )
 
     @app.get("/api/v1/refuels/summary", dependencies=[Depends(verify_api_key)])
     async def api_refuels_summary(limit: int = 15) -> dict[str, Any]:
@@ -805,6 +821,7 @@ def main() -> None:
         obd_sheets_sync=obd_sheets_sync,
         refuel_sync=refuel_sync,
         shift_end_provider=shift_end_provider,
+        reverse_geocoder=NominatimReverseGeocoderAdapter(),
     )
     try:
         uvicorn.run(app, host=settings.server_host, port=settings.server_port)

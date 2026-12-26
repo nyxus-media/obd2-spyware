@@ -598,7 +598,7 @@ def test_companion_batch_gzip_and_timeline_upload_and_dashboard_apis(tmp_path: P
 
         trips_res = client.get("/api/v1/trips", headers=headers).json()
         assert trips_res["total_trips"] == 1
-        assert trips_res["trips"][0]["place_label"] == "Sheetz"
+        assert trips_res["trips"][0]["place_label"] == "Delivery Shift"
 
         detail = client.get(
             "/api/v1/trips/detail",

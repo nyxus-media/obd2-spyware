@@ -336,3 +336,261 @@ def test_build_obd_dashboard_rows_includes_manual_vs_obd_comparison_section() ->
     assert dash[header_idx + 2][-1] == "No OBD2"
     assert any(r and r[0] == "Overall OBD2 vs. Manual Avg" for r in dash[header_idx + 3 :])
 
+
+def test_open_tank_prefers_ecu_odometer_across_capture_gaps() -> None:
+    cfg = load_app_config("config.example.yaml")
+    t0 = datetime(2026, 12, 24, 2, 30, 31, tzinfo=timezone.utc)
+    r0 = RefuelEvent(
+        timestamp=t0,
+        gallons=6.686,
+        price_per_gal=3.169,
+        station="Costco Gas",
+        odometer=40090.0,
+        card_used="costco_visa",
+        is_costco=True,
+        is_full_tank=True,
+    )
+    # 10 miles of GPS before a 17-minute capture gap, then 10 miles after;
+    # ECU odometer_km advances from 64518.7 km to 64778.6 km (161.49 mi total).
+    leg1 = _make_window_telemetry(
+        t0 + timedelta(minutes=5),
+        minutes=20,
+        step_sec=30,
+        start_fuel_pct=99.0,
+        end_fuel_pct=92.0,
+        speed_mph=30.0,
+    )
+    leg1 = [
+        p.model_copy(update={"odometer_km": 64518.7 + (i / max(1, len(leg1) - 1)) * 16.0})
+        for i, p in enumerate(leg1)
+    ]
+    leg2_start = leg1[-1].timestamp + timedelta(minutes=17)
+    leg2 = _make_window_telemetry(
+        leg2_start,
+        minutes=20,
+        step_sec=30,
+        start_fuel_pct=70.0,
+        end_fuel_pct=62.0,
+        speed_mph=30.0,
+    )
+    leg2 = [
+        p.model_copy(update={"odometer_km": 64762.6 + (i / max(1, len(leg2) - 1)) * 16.0})
+        for i, p in enumerate(leg2)
+    ]
+
+    summary = compute_open_tank_obd_summary(
+        refuels=[r0],
+        telemetry=[*leg1, *leg2],
+        config=cfg,
+        calibration_factor=1.0,
+        now=leg2[-1].timestamp + timedelta(minutes=1),
+    )
+    assert summary.distance_source == "obd_odometer"
+    assert summary.obd_miles == pytest.approx(161.49, abs=0.1)
+    assert summary.anchor_odometer_miles == pytest.approx(64518.7 * 0.621371, abs=0.1)
+    assert summary.latest_odometer_miles == pytest.approx(64778.6 * 0.621371, abs=0.1)
+
+
+def test_open_tank_anchors_to_pre_refuel_ecu_odometer_when_capture_starts_late() -> None:
+    cfg = load_app_config("config.example.yaml")
+    t0 = datetime(2026, 12, 18, 23, 38, 39, tzinfo=timezone.utc)
+    r0 = RefuelEvent(
+        timestamp=t0,
+        gallons=7.687,
+        price_per_gal=3.229,
+        station="Costco Gas",
+        odometer=39608.0,
+        card_used="costco_visa",
+        is_costco=True,
+        is_full_tank=True,
+    )
+    # Sample at pump just before r0 has 63743.1 km, then capture is off for 105 miles
+    # and resumes next day at 63912.6 km -> 64163.1 km (total 260.98 mi from pump).
+    pre_pump = [
+        _make_reading(t0 - timedelta(minutes=2), fuel_pct=42.0, speed_mph=0.0).model_copy(
+            update={"odometer_km": 63743.1}
+        ),
+    ]
+    late_start = t0 + timedelta(hours=23)
+    late_leg = _make_window_telemetry(
+        late_start,
+        minutes=30,
+        step_sec=30,
+        start_fuel_pct=70.0,
+        end_fuel_pct=26.0,
+        speed_mph=40.0,
+    )
+    late_leg = [
+        p.model_copy(update={"odometer_km": 63912.6 + (i / max(1, len(late_leg) - 1)) * (64163.1 - 63912.6)})
+        for i, p in enumerate(late_leg)
+    ]
+
+    summary = compute_open_tank_obd_summary(
+        refuels=[r0],
+        telemetry=[*pre_pump, *late_leg],
+        config=cfg,
+        calibration_factor=1.0,
+        now=late_leg[-1].timestamp + timedelta(minutes=1),
+    )
+    assert summary.distance_source == "obd_odometer"
+    assert summary.obd_miles == pytest.approx(260.98, abs=0.1)
+    assert summary.anchor_odometer_miles == pytest.approx(63743.1 * 0.621371, abs=0.1)
+
+
+def test_open_tank_auto_anchors_on_unlogged_refuel_jump_with_glitch_and_grace_filters() -> None:
+    cfg = load_app_config("config.example.yaml")
+    t0 = datetime(2026, 12, 18, 23, 38, 39, tzinfo=timezone.utc)
+    r0 = RefuelEvent(
+        timestamp=t0,
+        gallons=7.687,
+        price_per_gal=3.229,
+        station="Costco Gas",
+        odometer=39608.0,
+        card_used="costco_visa",
+        is_costco=True,
+        is_full_tank=True,
+    )
+
+    # 1. Post-log grace period (<= 15 min after t0): 44% -> 100% sender catch-up must be ignored.
+    early_grace = [
+        _make_reading(t0 + timedelta(minutes=1), fuel_pct=44.0, speed_mph=0.0).model_copy(
+            update={"odometer_km": 63743.1}
+        ),
+        _make_reading(t0 + timedelta(minutes=2), fuel_pct=100.0, speed_mph=10.0).model_copy(
+            update={"odometer_km": 63743.2}
+        ),
+        _make_reading(t0 + timedelta(minutes=3), fuel_pct=100.0, speed_mph=30.0).model_copy(
+            update={"odometer_km": 63744.0}
+        ),
+    ]
+
+    # 2. Tank 1 driving + 0.0% key-on glitch (must be ignored, not treated as a fill-up).
+    tank1 = [
+        _make_reading(t0 + timedelta(hours=23, minutes=0), fuel_pct=28.0, speed_mph=35.0).model_copy(
+            update={"odometer_km": 64160.0}
+        ),
+        _make_reading(t0 + timedelta(hours=23, minutes=1), fuel_pct=0.0, speed_mph=0.0).model_copy(
+            update={"odometer_km": 64160.5}
+        ),
+        _make_reading(t0 + timedelta(hours=23, minutes=2), fuel_pct=26.0, speed_mph=30.0).model_copy(
+            update={"odometer_km": 64161.0}
+        ),
+        _make_reading(t0 + timedelta(hours=23, minutes=3), fuel_pct=26.0, speed_mph=0.0).model_copy(
+            update={"odometer_km": 64163.1}
+        ),
+    ]
+
+    # 3. Genuine unlogged fill-up (> 15 min after t0): 26% -> 100% sustained >= 2 readings at 64163.1 km.
+    jump_ts = t0 + timedelta(hours=24)
+    tank2 = _make_window_telemetry(
+        jump_ts,
+        minutes=40,
+        step_sec=60,
+        start_fuel_pct=100.0,
+        end_fuel_pct=44.0,
+        speed_mph=35.0,
+    )
+    tank2 = [
+        p.model_copy(
+            update={"odometer_km": 64163.1 + (i / max(1, len(tank2) - 1)) * (64518.7 - 64163.1)}
+        )
+        for i, p in enumerate(tank2)
+    ]
+
+    summary = compute_open_tank_obd_summary(
+        refuels=[r0],
+        telemetry=[*early_grace, *tank1, *tank2],
+        config=cfg,
+        calibration_factor=1.0,
+        now=tank2[-1].timestamp + timedelta(minutes=1),
+    )
+    assert summary.unlogged_refuel_detected is True
+    assert summary.unlogged_refuel_utc == jump_ts
+    assert summary.warning is not None and "Unlogged fill-up" in summary.warning
+    assert summary.obd_miles == pytest.approx(220.96, abs=0.1)
+
+
+def test_open_tank_ignores_early_grace_jump_and_zero_glitch_without_real_jump() -> None:
+    cfg = load_app_config("config.example.yaml")
+    t0 = datetime(2026, 12, 24, 2, 30, 31, tzinfo=timezone.utc)
+    r0 = RefuelEvent(
+        timestamp=t0,
+        gallons=6.686,
+        price_per_gal=3.169,
+        station="Costco Gas",
+        odometer=40090.0,
+        card_used="costco_visa",
+        is_costco=True,
+        is_full_tank=True,
+    )
+    pts = [
+        # Sender catch-up within 15 min of r0: 44% -> 100%
+        _make_reading(t0 + timedelta(minutes=1), fuel_pct=44.0, speed_mph=0.0).model_copy(
+            update={"odometer_km": 64518.7}
+        ),
+        _make_reading(t0 + timedelta(minutes=2), fuel_pct=100.0, speed_mph=10.0).model_copy(
+            update={"odometer_km": 64519.0}
+        ),
+        # Key-on 0.0% glitch hours later -> 62%
+        _make_reading(t0 + timedelta(hours=5), fuel_pct=0.0, speed_mph=0.0).model_copy(
+            update={"odometer_km": 64600.0}
+        ),
+        _make_reading(t0 + timedelta(hours=5, minutes=1), fuel_pct=62.0, speed_mph=30.0).model_copy(
+            update={"odometer_km": 64610.0}
+        ),
+        _make_reading(t0 + timedelta(hours=5, minutes=2), fuel_pct=61.0, speed_mph=30.0).model_copy(
+            update={"odometer_km": 64620.0}
+        ),
+    ]
+
+    summary = compute_open_tank_obd_summary(
+        refuels=[r0],
+        telemetry=pts,
+        config=cfg,
+        calibration_factor=1.0,
+        now=pts[-1].timestamp + timedelta(minutes=1),
+    )
+    assert summary.unlogged_refuel_detected is False
+    assert summary.unlogged_refuel_utc is None
+    assert summary.warning is None
+    assert summary.obd_miles == pytest.approx((64620.0 - 64518.7) * 0.621371, abs=0.1)
+
+
+def test_partial_capture_window_skipped_in_calibration_and_marked_partial_in_comparison() -> None:
+    from mazda_fuel_advisor.trip_analytics import compute_calibration_factor
+
+    cfg = load_app_config("config.example.yaml")
+    t0 = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(days=2)
+    t2 = t1 + timedelta(days=2)
+    t3 = t2 + timedelta(days=2)
+
+    r0 = RefuelEvent(timestamp=t0, gallons=8.0, price_per_gal=3.0, station="Costco Gas", odometer=39000.0, is_full_tank=True)
+    r1 = RefuelEvent(timestamp=t1, gallons=8.0, price_per_gal=3.0, station="Costco Gas", odometer=39240.0, is_full_tank=True)
+    r2 = RefuelEvent(timestamp=t2, gallons=8.0, price_per_gal=3.0, station="Costco Gas", odometer=39480.0, is_full_tank=True)
+    # Window 3 (t2 -> t3): 240 manual miles, ECU odometer spans 240 mi, but only 100 mi (~42%) captured continuously!
+    r3 = RefuelEvent(timestamp=t3, gallons=8.0, price_per_gal=3.0, station="Costco Gas", odometer=39720.0, is_full_tank=True, metadata={"trip_miles": 240.0})
+
+    # Full windows 1 & 2: 240 mi, 8.0 gal raw MAF -> true cal = 1.00
+    w1 = _make_window_telemetry(t0 + timedelta(minutes=5), minutes=360, step_sec=60, speed_mph=40.0, fuel_rate_lph=3.785411784 * (8.0 / 6.0))
+    w2 = _make_window_telemetry(t1 + timedelta(minutes=5), minutes=360, step_sec=60, speed_mph=40.0, fuel_rate_lph=3.785411784 * (8.0 / 6.0))
+
+    # Partial window 3: 150 min @ 40 mph = 100 captured mi (only 3.33 gal raw MAF), but ECU 0xA6 spans full 240 mi (386.24 km)!
+    w3 = _make_window_telemetry(t2 + timedelta(minutes=5), minutes=150, step_sec=60, speed_mph=40.0, fuel_rate_lph=3.785411784 * (8.0 / 6.0))
+    w3 = [
+        p.model_copy(update={"odometer_km": 63536.9 + (i / max(1, len(w3) - 1)) * (240.0 / 0.621371)})
+        for i, p in enumerate(w3)
+    ]
+
+    cal = compute_calibration_factor([r0, r1, r2, r3], [*w1, *w2, *w3], cfg)
+    assert cal.full_tank_windows_used == 2
+    assert cal.calibration_factor == pytest.approx(1.0, abs=0.02)
+
+    comps = compute_refuel_obd_comparisons([r0, r1, r2, r3], [*w1, *w2, *w3], cfg, calibration_factor=cal.calibration_factor)
+    assert comps[-1].obd_miles == pytest.approx(240.0, abs=0.2)
+    assert comps[-1].distance_source == "obd_odometer"
+    assert comps[-1].coverage_status == "Partial OBD2"
+
+
+
+

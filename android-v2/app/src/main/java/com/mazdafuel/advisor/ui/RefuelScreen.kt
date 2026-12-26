@@ -92,8 +92,13 @@ fun RefuelScreen(
                         style = MaterialTheme.typography.bodySmall,
                     )
                 } else {
+                    val sourceLabel = when (openTank?.distanceSource) {
+                        "obd_odometer" -> "ECU Odo"
+                        "gps_haversine" -> "GPS est."
+                        else -> "--"
+                    }
                     Text(
-                        "OBD2 Miles: ${"%.1f".format(openTank?.obdMiles ?: 0.0)} mi | " +
+                        "OBD2 Miles ($sourceLabel): ${"%.1f".format(openTank?.obdMiles ?: 0.0)} mi | " +
                             "MAF Burn: ${"%.2f".format(openTank?.obdCalMafGallons ?: 0.0)} gal | " +
                             "Est. MPG: ${openTank?.obdMpg?.let { "%.1f".format(it) } ?: "--"}",
                         style = MaterialTheme.typography.bodyMedium,
@@ -103,6 +108,14 @@ fun RefuelScreen(
                             "OBD2 Samples: ${openTank?.obdSampleCount ?: 0}",
                         style = MaterialTheme.typography.bodySmall,
                     )
+                    if (!openTank?.warning.isNullOrBlank()) {
+                        Text(
+                            openTank!!.warning!!,
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
                 }
             }
         }

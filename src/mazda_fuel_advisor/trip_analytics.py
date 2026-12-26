@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import statistics
 from datetime import datetime, timedelta
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from mazda_fuel_advisor.config import AppConfig
 from mazda_fuel_advisor.models import (
@@ -38,6 +38,7 @@ _CRANK_SAG_MAX_V = 11.5
 _CRANK_DROP_DELTA_V = 0.8
 _CHARGING_LOW_V = 12.4
 _CHARGING_HIGH_V = 15.2
+_KM_TO_MILES = 0.621371
 
 
 def instantaneous_fuel_lph(reading: TelemetryReading) -> float | None:
@@ -99,13 +100,30 @@ def compute_calibration_factor(
 
         raw_gal = 0.0
         covered_sec = 0.0
+        captured_mi = 0.0
         for j in range(1, len(win_tel)):
+            p0, p1 = win_tel[j - 1], win_tel[j]
             seg_gal = integrate_segment_fuel_gallons(
-                win_tel[j - 1], win_tel[j], calibration_factor=1.0, max_dt_seconds=60.0
+                p0, p1, calibration_factor=1.0, max_dt_seconds=60.0
             )
             if seg_gal is not None:
+                dt = (p1.timestamp - p0.timestamp).total_seconds()
                 raw_gal += seg_gal
-                covered_sec += (win_tel[j].timestamp - win_tel[j - 1].timestamp).total_seconds()
+                covered_sec += dt
+                captured_mi += _segment_distance_miles(p0, p1, dt)
+
+        expected_mi: float | None = None
+        odo0 = sorted_refuels[i0].odometer
+        odo1 = sorted_refuels[i1].odometer
+        if odo0 is not None and odo1 is not None and odo1 > odo0:
+            expected_mi = odo1 - odo0
+        else:
+            valid_odos = [p.odometer_km for p in win_tel if p.odometer_km is not None and p.odometer_km > 0.0]
+            if len(valid_odos) >= 2 and valid_odos[-1] > valid_odos[0]:
+                expected_mi = (valid_odos[-1] - valid_odos[0]) * _KM_TO_MILES
+
+        if expected_mi is not None and expected_mi > 10.0 and captured_mi < 0.80 * expected_mi:
+            continue
 
         if raw_gal > 0.1 and covered_sec >= 60.0:
             windows.append((pump_gallons, raw_gal))
@@ -358,6 +376,7 @@ def segment_trips_and_cycles(
     calibration_factor: float = 1.0,
     config: AppConfig | None = None,
     place_aliases: Mapping[str, str] | None = None,
+    gps_destination_resolver: Callable[[float, float], str | None] | None = None,
 ) -> list[TripSummary]:
     """Group telemetry into Ignition Cycles and stitch into Personal Trips or unified Shifts."""
     sorted_tel = sorted(telemetry, key=lambda r: r.timestamp)
@@ -477,17 +496,35 @@ def segment_trips_and_cycles(
                             descent_m += abs(dh)
 
         place_label: str | None = None
-        end_pt = grp[-1][-1]
-        for v in sorted_visits:
-            if v.start_utc <= t_end + timedelta(minutes=5) and v.end_utc >= t_end - timedelta(minutes=2):
-                resolved = _resolve_visit_label(v, place_aliases)
-                if resolved:
-                    place_label = resolved
-                    break
-        if place_label is None and home_geofence is not None:
-            h_lat, h_lon, h_rad = home_geofence
-            if haversine_miles(end_pt.lat, end_pt.lon, h_lat, h_lon) <= h_rad:
-                place_label = "Home"
+        if category == TripCategory.UBER_EATS_SHIFT:
+            place_label = "Delivery Shift"
+        else:
+            end_pt = grp[-1][-1]
+            for v in sorted_visits:
+                if v.start_utc <= t_end + timedelta(minutes=5) and v.end_utc >= t_end - timedelta(minutes=2):
+                    resolved = _resolve_visit_label(v, place_aliases)
+                    if resolved:
+                        place_label = resolved
+                        break
+            if place_label is None and home_geofence is not None:
+                h_lat, h_lon, h_rad = home_geofence
+                if haversine_miles(end_pt.lat, end_pt.lon, h_lat, h_lon) <= h_rad:
+                    place_label = "Home"
+            has_gps = end_pt.lat != 0.0 or end_pt.lon != 0.0
+            if place_label is None and has_gps and config is not None and config.pinned_stations:
+                best_station: tuple[float, str] | None = None
+                for st in config.pinned_stations:
+                    dist = haversine_miles(end_pt.lat, end_pt.lon, st.lat, st.lon)
+                    if dist <= 0.20 and (best_station is None or dist < best_station[0]):
+                        best_station = (dist, st.name)
+                if best_station is not None:
+                    place_label = best_station[1]
+            if place_label is None and has_gps and gps_destination_resolver is not None:
+                resolved_gps = gps_destination_resolver(end_pt.lat, end_pt.lon)
+                if resolved_gps:
+                    place_label = resolved_gps
+            if place_label is None and has_gps:
+                place_label = f"Near {end_pt.lat:.3f}, {end_pt.lon:.3f}"
 
         speed_bands = [
             SpeedBandMetrics(
@@ -690,24 +727,120 @@ def evaluate_vehicle_health(
     return anomalies
 
 
-def _integrate_window_obd(
-    points: Sequence[TelemetryReading],
-    calibration_factor: float,
-    tank_gallons: float,
-    refuel_jump_pct: float,
-) -> tuple[float, float, float, float | None]:
-    """Integrate GPS miles, raw/calibrated MAF gallons, and fuel-% drop across a window."""
-    if not points:
-        return (0.0, 0.0, 0.0, None)
+def _find_anchor_odometer_km(
+    sorted_tel: Sequence[TelemetryReading],
+    anchor_ts: datetime,
+    lookback_hours: float = 24.0,
+) -> float | None:
+    """Return the latest valid ECU odometer_km recorded at or before anchor_ts."""
+    min_ts = anchor_ts - timedelta(hours=lookback_hours)
+    latest: float | None = None
+    for r in sorted_tel:
+        if r.timestamp > anchor_ts:
+            break
+        if r.timestamp >= min_ts and r.odometer_km is not None and r.odometer_km > 0.0:
+            latest = r.odometer_km
+    return latest
 
-    obd_miles = 0.0
-    raw_maf_gal = 0.0
+
+def _find_latest_unlogged_refuel_jump(
+    pts: Sequence[TelemetryReading],
+    since_utc: datetime | None,
+    jump_pct: float,
+    grace_minutes: float = 15.0,
+) -> tuple[datetime, float | None] | None:
+    """Detect the latest sustained fuel-level jump after `since_utc` + grace window."""
+    valid = [p for p in pts if p.fuel_pct > 1.0]
+    if len(valid) < 3:
+        return None
+
+    latest_jump: tuple[datetime, float | None] | None = None
+    grace_sec = grace_minutes * 60.0
+    for i in range(1, len(valid) - 1):
+        curr = valid[i]
+        if since_utc is not None and (curr.timestamp - since_utc).total_seconds() < grace_sec:
+            continue
+        pre_slice = valid[max(0, i - 3) : i]
+        post_slice = valid[i : min(len(valid), i + 3)]
+        if len(post_slice) < 2:
+            continue
+        if (curr.fuel_pct - valid[i - 1].fuel_pct) < (jump_pct * 0.5):
+            continue
+        pre_med = statistics.median(p.fuel_pct for p in pre_slice)
+        post_med = statistics.median(p.fuel_pct for p in post_slice)
+        if (post_med - pre_med) >= jump_pct:
+            odo_km = curr.odometer_km if (curr.odometer_km is not None and curr.odometer_km > 0.0) else None
+            latest_jump = (curr.timestamp, odo_km)
+    return latest_jump
+
+
+def _compute_window_distance_miles(
+    points: Sequence[TelemetryReading],
+    anchor_odometer_km: float | None = None,
+) -> tuple[float, str, float | None, float | None]:
+    """Compute window distance preferring ECU 0xA6 odometer delta, falling back to GPS."""
+    valid_odos = [
+        p.odometer_km
+        for p in points
+        if p.odometer_km is not None and p.odometer_km > 0.0
+    ]
+    if valid_odos:
+        end_km = valid_odos[-1]
+        start_km: float | None = None
+        if (
+            anchor_odometer_km is not None
+            and anchor_odometer_km > 0.0
+            and anchor_odometer_km <= valid_odos[0] + 0.5
+            and end_km >= anchor_odometer_km
+        ):
+            start_km = anchor_odometer_km
+        elif len(valid_odos) >= 2:
+            start_km = valid_odos[0]
+
+        if start_km is not None:
+            delta_mi = (end_km - start_km) * _KM_TO_MILES
+            if 0.0 <= delta_mi <= 2000.0:
+                return (
+                    round(delta_mi, 2),
+                    "obd_odometer",
+                    round(start_km * _KM_TO_MILES, 2),
+                    round(end_km * _KM_TO_MILES, 2),
+                )
+
+    gps_miles = 0.0
     for i in range(1, len(points)):
         p0, p1 = points[i - 1], points[i]
         dt = (p1.timestamp - p0.timestamp).total_seconds()
         if dt <= 0.0 or dt > 60.0:
             continue
-        obd_miles += _segment_distance_miles(p0, p1, dt)
+        gps_miles += _segment_distance_miles(p0, p1, dt)
+
+    source = "gps_haversine" if len(points) >= 2 else "none"
+    return (round(gps_miles, 2), source, None, None)
+
+
+def _integrate_window_obd(
+    points: Sequence[TelemetryReading],
+    calibration_factor: float,
+    tank_gallons: float,
+    refuel_jump_pct: float,
+    anchor_odometer_km: float | None = None,
+) -> tuple[float, float, float, float | None, str, float | None, float | None, float]:
+    """Integrate window miles (ECU odometer preferred), MAF gallons, fuel-% drop, and captured GPS miles."""
+    if not points:
+        return (0.0, 0.0, 0.0, None, "none", None, None, 0.0)
+
+    obd_miles, distance_source, anchor_mi, latest_mi = _compute_window_distance_miles(
+        points, anchor_odometer_km=anchor_odometer_km
+    )
+    raw_maf_gal = 0.0
+    captured_miles = 0.0
+    for i in range(1, len(points)):
+        p0, p1 = points[i - 1], points[i]
+        dt = (p1.timestamp - p0.timestamp).total_seconds()
+        if dt <= 0.0 or dt > 60.0:
+            continue
+        captured_miles += _segment_distance_miles(p0, p1, dt)
         seg_raw = integrate_segment_fuel_gallons(p0, p1, calibration_factor=1.0, max_dt_seconds=60.0)
         if seg_raw is not None:
             raw_maf_gal += seg_raw
@@ -730,7 +863,16 @@ def _integrate_window_obd(
         if drop_pct > 0.0:
             fuel_drop_gal = round((drop_pct / 100.0) * tank_gallons, 3)
 
-    return (round(obd_miles, 2), round(raw_maf_gal, 3), round(cal_maf_gal, 3), fuel_drop_gal)
+    return (
+        obd_miles,
+        round(raw_maf_gal, 3),
+        round(cal_maf_gal, 3),
+        fuel_drop_gal,
+        distance_source,
+        anchor_mi,
+        latest_mi,
+        round(captured_miles, 2),
+    )
 
 
 def compute_refuel_obd_comparisons(
@@ -808,11 +950,13 @@ def compute_refuel_obd_comparisons(
             )
             continue
 
-        obd_miles, raw_gal, cal_gal, fuel_drop_gal = _integrate_window_obd(
+        anchor_odo_km = _find_anchor_odometer_km(sorted_tel, t_start)
+        obd_miles, raw_gal, cal_gal, fuel_drop_gal, dist_source, _, _, captured_miles = _integrate_window_obd(
             win_tel,
             calibration_factor=calibration_factor,
             tank_gallons=config.vehicle.tank_gallons,
             refuel_jump_pct=config.alerts.refuel_jump_pct,
+            anchor_odometer_km=anchor_odo_km,
         )
         obd_mpg = round(obd_miles / cal_gal, 1) if cal_gal > 0.0 else None
         obd_cost = round(cal_gal * curr.price_per_gal, 2) if cal_gal > 0.0 else None
@@ -836,7 +980,7 @@ def compute_refuel_obd_comparisons(
         cost_delta = round(obd_cost - manual_cost, 2) if obd_cost is not None else None
         implied_cal = round(curr.gallons / raw_gal, 4) if raw_gal > 0.1 else None
 
-        if manual_trip_miles is not None and manual_trip_miles > 0.0 and obd_miles < 0.80 * manual_trip_miles:
+        if manual_trip_miles is not None and manual_trip_miles > 0.0 and captured_miles < 0.80 * manual_trip_miles:
             coverage = "Partial OBD2"
         else:
             coverage = "Full OBD2"
@@ -869,6 +1013,7 @@ def compute_refuel_obd_comparisons(
                 cost_delta_usd=cost_delta,
                 implied_calibration_factor=implied_cal,
                 coverage_status=coverage,
+                distance_source=dist_source,
             )
         )
 
@@ -886,9 +1031,10 @@ def compute_open_tank_obd_summary(
     sorted_refuels = sorted(refuels, key=lambda r: r.timestamp)
     since = sorted_refuels[-1].timestamp if sorted_refuels else None
     until = ensure_utc(now) if now is not None else None
+    sorted_tel = sorted(telemetry, key=lambda r: r.timestamp)
     pts = [
         r
-        for r in sorted(telemetry, key=lambda r: r.timestamp)
+        for r in sorted_tel
         if (since is None or r.timestamp >= since)
         and (until is None or r.timestamp <= until)
     ]
@@ -897,11 +1043,37 @@ def compute_open_tank_obd_summary(
             since_refuel_utc=since,
             obd_sample_count=len(pts),
         )
-    obd_miles, raw_gal, cal_gal, _ = _integrate_window_obd(
+    unlogged_jump = _find_latest_unlogged_refuel_jump(
+        pts,
+        since_utc=since,
+        jump_pct=config.alerts.refuel_jump_pct,
+    )
+    unlogged_detected = False
+    unlogged_utc: datetime | None = None
+    warning: str | None = None
+    anchor_ts = since
+    jump_odo_km: float | None = None
+    if unlogged_jump is not None:
+        jump_ts, jump_odo_km = unlogged_jump
+        pts = [r for r in pts if r.timestamp >= jump_ts]
+        anchor_ts = jump_ts
+        unlogged_detected = True
+        unlogged_utc = jump_ts
+        warning = (
+            f"Unlogged fill-up detected on {jump_ts.strftime('%Y-%m-%d %H:%M UTC')}; "
+            "showing miles since then."
+        )
+
+    anchor_odo_km = _find_anchor_odometer_km(sorted_tel, anchor_ts) if anchor_ts is not None else None
+    if anchor_odo_km is None:
+        anchor_odo_km = jump_odo_km
+
+    obd_miles, raw_gal, cal_gal, _, dist_source, anchor_mi, latest_mi, _ = _integrate_window_obd(
         pts,
         calibration_factor=calibration_factor,
         tank_gallons=config.vehicle.tank_gallons,
         refuel_jump_pct=config.alerts.refuel_jump_pct,
+        anchor_odometer_km=anchor_odo_km,
     )
     obd_mpg = round(obd_miles / cal_gal, 1) if cal_gal > 0.0 else None
     return OpenTankObdSummary(
@@ -911,4 +1083,10 @@ def compute_open_tank_obd_summary(
         obd_raw_maf_gallons=raw_gal,
         obd_cal_maf_gallons=cal_gal,
         obd_mpg=obd_mpg,
+        distance_source=dist_source,
+        anchor_odometer_miles=anchor_mi,
+        latest_odometer_miles=latest_mi,
+        unlogged_refuel_detected=unlogged_detected,
+        unlogged_refuel_utc=unlogged_utc,
+        warning=warning,
     )

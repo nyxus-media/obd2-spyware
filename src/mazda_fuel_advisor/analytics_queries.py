@@ -5,11 +5,12 @@ from __future__ import annotations
 import statistics
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from mazda_fuel_advisor.config import AppConfig, RuntimeSettings
 from mazda_fuel_advisor.db import FuelAdvisorStore
 from mazda_fuel_advisor.earnings_analytics import _cluster_shifts
+from mazda_fuel_advisor.earnings_pipeline import build_earnings_summary
 from mazda_fuel_advisor.models import (
     RefuelEvent,
     TelemetryReading,
@@ -19,6 +20,7 @@ from mazda_fuel_advisor.models import (
 )
 from mazda_fuel_advisor.sheet_import import normalize_card_name
 from mazda_fuel_advisor.stations import select_best_card
+from mazda_fuel_advisor.telemetry import haversine_miles
 from mazda_fuel_advisor.trip_analytics import (
     _WARM_ECT_C,
     _is_live_engine_point,
@@ -106,6 +108,36 @@ def _attach_cached_weather(
     return enriched
 
 
+def _build_gps_destination_resolver(
+    store: FuelAdvisorStore,
+    as_of: datetime,
+) -> Callable[[float, float], str | None]:
+    """Build a read-only GPS destination resolver from station_cache, geocode_cache, and area_aliases."""
+    area_aliases = {k.lower(): v for k, v in store.get_area_aliases().items()}
+    cached_stations = store.get_cached_stations(
+        now=as_of,
+        price_ttl_minutes=525600,
+        station_ttl_days=365,
+    )
+
+    def _resolve(lat: float, lon: float) -> str | None:
+        best_station: tuple[float, str] | None = None
+        for st in cached_stations:
+            dist = haversine_miles(lat, lon, st.lat, st.lon)
+            if dist <= 0.15 and (best_station is None or dist < best_station[0]):
+                best_station = (dist, st.name)
+        if best_station is not None:
+            return best_station[1]
+
+        geo = store.get_cached_geocode(lat, lon)
+        if geo is not None:
+            aliased = area_aliases.get(geo.raw_area.lower()) if geo.raw_area else None
+            return aliased or geo.neighborhood or geo.raw_area or geo.city
+        return None
+
+    return _resolve
+
+
 def _compute_trips_and_calibration(
     store: FuelAdvisorStore,
     config: AppConfig,
@@ -141,6 +173,7 @@ def _compute_trips_and_calibration(
         calibration_factor=calibration.calibration_factor,
         config=config,
         place_aliases=aliases,
+        gps_destination_resolver=_build_gps_destination_resolver(store, now_utc),
     )
     trips = _attach_cached_weather(store, trips)
     return (trips, calibration, telemetry)
@@ -482,6 +515,197 @@ def build_refuel_summary_payload(
         "open_tank": open_tank.model_dump(mode="json"),
         "recent_comparisons": [c.model_dump(mode="json") for c in recent],
     }
+
+
+def build_dashboard_payload(
+    store: FuelAdvisorStore,
+    config: AppConfig,
+    days: int = 30,
+    home_geofence: tuple[float, float, float] | None = None,
+    as_of: datetime | None = None,
+    spreadsheet_url: str = "",
+    sheets_configured: bool = False,
+) -> dict[str, Any]:
+    """Build the 4-section native Dashboard JSON payload from local SQLite."""
+    from zoneinfo import ZoneInfo
+
+    now_utc = ensure_utc(as_of) if as_of is not None else datetime.now(timezone.utc)
+    trips, calibration, _ = _compute_trips_and_calibration(
+        store, config, days=days, home_geofence=home_geofence, as_of=now_utc
+    )
+
+    by_band: dict[str, dict[str, float]] = {}
+    by_cat: dict[str, dict[str, Any]] = {}
+    tot_miles = tot_gal = tot_idle_gal = tot_idle_sec = tot_cold_gal = tot_mov_gal = tot_climb = 0.0
+    tot_restarts = tot_cold_starts = 0
+    for t in trips:
+        tot_miles += t.distance_miles
+        tot_gal += t.fuel_gallons
+        tot_idle_gal += t.idle_gallons
+        tot_idle_sec += t.idle_seconds
+        tot_cold_gal += t.cold_start_gallons
+        tot_mov_gal += t.moving_gallons
+        tot_climb += t.climb_meters
+        tot_restarts += t.restart_count
+        tot_cold_starts += t.cold_start_count
+
+        cat_slot = by_cat.setdefault(
+            t.trip_category.value,
+            {"trips": 0, "miles": 0.0, "gallons": 0.0, "idle_gallons": 0.0, "cold_start_gallons": 0.0},
+        )
+        cat_slot["trips"] += 1
+        cat_slot["miles"] += t.distance_miles
+        cat_slot["gallons"] += t.fuel_gallons
+        cat_slot["idle_gallons"] += t.idle_gallons
+        cat_slot["cold_start_gallons"] += t.cold_start_gallons
+
+        for sb in t.speed_bands:
+            b_slot = by_band.setdefault(sb.band, {"miles": 0.0, "gallons": 0.0, "seconds": 0.0})
+            b_slot["miles"] += sb.miles
+            b_slot["gallons"] += sb.gallons
+            b_slot["seconds"] += sb.seconds
+
+    band_defs = [
+        ("urban_0_25", "0-25 mph Urban"),
+        ("arterial_25_45", "25-45 mph Arterial"),
+        ("highway_45_60", "45-60 mph Highway"),
+        ("interstate_60_plus", "60+ mph Interstate"),
+    ]
+    speed_bands_out = [
+        {
+            "key": key,
+            "label": label,
+            "miles": round(by_band.get(key, {}).get("miles", 0.0), 2),
+            "gallons": round(by_band.get(key, {}).get("gallons", 0.0), 4),
+            "mpg": (
+                round(by_band[key]["miles"] / by_band[key]["gallons"], 1)
+                if key in by_band and by_band[key]["gallons"] > 0
+                else None
+            ),
+            "minutes": round(by_band.get(key, {}).get("seconds", 0.0) / 60.0, 1),
+        }
+        for key, label in band_defs
+    ]
+
+    cat_out = [
+        {
+            "key": k,
+            "label": k.replace("_", " ").title(),
+            "trips": v["trips"],
+            "miles": round(v["miles"], 2),
+            "gallons": round(v["gallons"], 4),
+            "mpg": round(v["miles"] / v["gallons"], 1) if v["gallons"] > 0 else None,
+            "idle_gallons": round(v["idle_gallons"], 4),
+            "cold_start_gallons": round(v["cold_start_gallons"], 4),
+        }
+        for k, v in sorted(by_cat.items())
+    ]
+
+    rolling_tank_mpg = store.get_effective_mpg(
+        config.vehicle.baseline_mpg,
+        window_fillups=config.vehicle.mpg_window_fillups,
+        since_date=config.vehicle.mpg_since_date,
+        safety_factor=config.vehicle.mpg_safety_factor,
+    )
+    health = build_vehicle_health_report(store, config, days=14, as_of=now_utc)
+    anomalies = health.get("active_anomalies") or []
+    anomaly_titles = [str(a.get("title", "")) for a in anomalies if a.get("title")]
+    health_status = {
+        "active_anomaly_count": len(anomalies),
+        "is_all_clear": len(anomalies) == 0,
+        "summary_label": "All clear" if not anomaly_titles else "; ".join(anomaly_titles),
+        "anomaly_titles": anomaly_titles,
+    }
+
+    earnings = build_earnings_summary(store, config, weeks=6, include_shifts=False, as_of=now_utc)
+    tz = ZoneInfo(config.vehicle.timezone)
+    uber_eats_weeks = [
+        {
+            "week_start_local": rep["week_start_local"],
+            "week_end_local": _local_iso_date(rep["period_end_utc"], tz),
+            "delivery_count": rep["delivery_count"],
+            "shift_count": rep["shift_count"],
+            "active_hours": round(float(rep["active_hours"]), 2),
+            "gross_earnings_usd": round(float(rep["gross_earnings_usd"]), 2),
+            "base_fare_usd": round(float(rep["base_fare_usd"]), 2),
+            "tip_usd": round(float(rep["tip_usd"]), 2),
+            "oip_insurance_usd": round(float(rep["oip_insurance_usd"]), 2),
+            "delivery_miles": rep.get("tax_deductible_miles"),
+            "bookend_miles": rep.get("shift_bookend_miles"),
+            "net_fuel_cost_usd": rep.get("net_fuel_cost_usd"),
+            "cash_flow_net_usd": round(float(rep["cash_flow_net_usd"]), 2),
+            "cash_flow_net_per_hr": round(float(rep["cash_flow_net_per_hr"]), 2),
+            "economic_net_usd": rep.get("economic_net_usd"),
+            "irs_mileage_deduction_usd": rep.get("irs_mileage_deduction_usd"),
+            "estimated_tax_reserve_usd": rep.get("estimated_tax_reserve_usd"),
+            "data_status": rep.get("data_status", ""),
+        }
+        for rep in earnings.get("reports", [])
+    ]
+
+    trips_sorted = sorted(trips, key=lambda t: t.start_utc, reverse=True)[:25]
+    recent_trips = [
+        {
+            "start_utc": t.start_utc.isoformat(),
+            "end_utc": t.end_utc.isoformat(),
+            "duration_minutes": round(max(0.0, (t.end_utc - t.start_utc).total_seconds()) / 60.0, 1),
+            "trip_category": t.trip_category.value,
+            "category_label": t.trip_category.value.replace("_", " ").title(),
+            "destination": (
+                "Delivery Shift"
+                if t.trip_category.value == "uber_eats_shift"
+                else (t.place_label or "")
+            ),
+            "distance_miles": round(t.distance_miles, 2),
+            "fuel_gallons": round(t.fuel_gallons, 3),
+            "mpg": round(t.mpg, 1) if t.mpg is not None else None,
+            "idle_gallons": round(t.idle_gallons, 3),
+            "idle_minutes": round(t.idle_seconds / 60.0, 1),
+            "restart_count": t.restart_count,
+            "weather_temp_c": round(t.weather_temp_c, 1) if t.weather_temp_c is not None else None,
+        }
+        for t in trips_sorted
+    ]
+
+    refuel_summary = build_refuel_summary_payload(store=store, config=config, as_of=now_utc, limit=20)
+    return {
+        "generated_at_utc": now_utc.isoformat(),
+        "sheets_configured": sheets_configured,
+        "spreadsheet_url": spreadsheet_url,
+        "fuel_efficiency": {
+            "days": days,
+            "totals": {
+                "trips": len(trips),
+                "miles": round(tot_miles, 2),
+                "gallons": round(tot_gal, 4),
+                "mpg": round(tot_miles / tot_gal, 1) if tot_gal > 0 else None,
+                "moving_gallons": round(tot_mov_gal, 4),
+                "idle_gallons": round(tot_idle_gal, 4),
+                "idle_seconds": round(tot_idle_sec, 1),
+                "cold_start_gallons": round(tot_cold_gal, 4),
+                "climb_meters": round(tot_climb, 1),
+                "restart_count": tot_restarts,
+                "cold_start_count": tot_cold_starts,
+            },
+            "rolling_tank_mpg": rolling_tank_mpg,
+            "calibration": calibration.model_dump(mode="json"),
+            "by_speed_band": speed_bands_out,
+            "by_category": cat_out,
+            "health_status": health_status,
+        },
+        "uber_eats_weeks": uber_eats_weeks,
+        "recent_trips": recent_trips,
+        "refuel_history": {
+            "open_tank": refuel_summary["open_tank"],
+            "last_odometer": refuel_summary["last_odometer"],
+            "recent_refuels": refuel_summary["recent_comparisons"],
+        },
+    }
+
+
+def _local_iso_date(raw_iso: str, tz: Any) -> str:
+    dt = datetime.fromisoformat(str(raw_iso).replace("Z", "+00:00"))
+    return ensure_utc(dt).astimezone(tz).date().isoformat()
 
 
 _BASELINE_WARM_RESTART_EXCESS_GAL = 0.00065

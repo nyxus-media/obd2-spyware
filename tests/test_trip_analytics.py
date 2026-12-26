@@ -416,6 +416,44 @@ def test_shift_mode_splits_across_overnight_gap_above_shift_gap() -> None:
     ]
     trips = segment_trips_and_cycles(telemetry=tel, companion_samples=samples, config=cfg)
     assert len(trips) == 2
+    assert all(t.place_label == "Delivery Shift" for t in trips)
+
+
+def test_non_shift_trip_guesses_destination_from_pinned_station_resolver_or_coords() -> None:
+    """Non-shift trips fall back through pinned stations -> gps_destination_resolver -> Near lat, lon."""
+    cfg = load_app_config("config.example.yaml")
+    pinned = cfg.pinned_stations[0]
+    t0 = datetime(2026, 12, 14, 17, 0, tzinfo=timezone.utc)
+
+    # Trip 1: ends right at pinned station
+    tel1 = [
+        _reading(t0 + timedelta(seconds=s), lat=pinned.lat + 0.0002 * (2 - i), lon=pinned.lon, run_time_sec=s)
+        for i, s in enumerate((0, 30, 60))
+    ]
+    # Trip 2 (10 min later): ends at Salem Church (resolved via gps_destination_resolver)
+    t1 = t0 + timedelta(minutes=10)
+    tel2 = [
+        _reading(t1 + timedelta(seconds=s), lat=38.2924, lon=-77.5161, run_time_sec=s)
+        for s in (0, 30, 60)
+    ]
+    # Trip 3 (20 min later): ends at uncached coordinates -> "Near 38.471, -78.009"
+    t2 = t0 + timedelta(minutes=20)
+    tel3 = [
+        _reading(t2 + timedelta(seconds=s), lat=38.4713, lon=-78.0086, run_time_sec=s)
+        for s in (0, 30, 60)
+    ]
+
+    def _resolver(lat: float, lon: float) -> str | None:
+        if abs(lat - 38.2924) < 0.005 and abs(lon - (-77.5161)) < 0.005:
+            return "Salem Church"
+        return None
+
+    trips = segment_trips_and_cycles(
+        telemetry=[*tel1, *tel2, *tel3],
+        config=cfg,
+        gps_destination_resolver=_resolver,
+    )
+    assert [t.place_label for t in trips] == [pinned.name, "Salem Church", "Near 38.471, -78.009"]
 
 
 def test_frozen_post_shutdown_rpm_and_gap_bridging_do_not_trigger_bad_charging() -> None:

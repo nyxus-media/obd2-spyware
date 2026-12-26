@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.provider.Settings
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -14,9 +15,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -40,6 +45,7 @@ fun HealthSettingsScreen(
     onSaveConfig: (String, String, Boolean) -> Unit,
     onPickTimelineJson: () -> Unit,
     onRefreshObdDevices: () -> Unit = {},
+    onToggleObdDeviceList: () -> Unit = {},
     onSelectObdDevice: (PairedObdDevice) -> Unit = {},
     onProbePids: () -> Unit = {},
     onTogglePassiveOfferCapture: (Boolean) -> Unit = {},
@@ -100,13 +106,40 @@ fun HealthSettingsScreen(
                     else "No paired vLinker FD selected yet. Pair in Android Bluetooth settings (PIN 1234).",
                     style = MaterialTheme.typography.bodySmall,
                 )
-                state.pairedObdDevices.forEach { dev ->
-                    OutlinedButton(
-                        onClick = { onSelectObdDevice(dev) },
+                OutlinedButton(
+                    onClick = onToggleObdDeviceList,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        val mark = if (dev.address == state.obdDeviceAddress) "[Active] " else ""
-                        Text("$mark${dev.name} (${dev.address})")
+                        Text("Paired Devices (${state.pairedObdDevices.size})")
+                        Icon(
+                            imageVector = if (state.obdDeviceListExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = if (state.obdDeviceListExpanded) "Collapse devices" else "Expand devices",
+                        )
+                    }
+                }
+                AnimatedVisibility(visible = state.obdDeviceListExpanded) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (state.pairedObdDevices.isEmpty()) {
+                            Text(
+                                "No paired Bluetooth devices found. Tap Scan Paired after pairing.",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        } else {
+                            state.pairedObdDevices.forEach { dev ->
+                                OutlinedButton(
+                                    onClick = { onSelectObdDevice(dev) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    val mark = if (dev.address == state.obdDeviceAddress) "[Active] " else ""
+                                    Text("$mark${dev.name} (${dev.address})")
+                                }
+                            }
+                        }
                     }
                 }
                 Button(

@@ -488,6 +488,12 @@ def build_obd_dashboard_rows(
 class ObdTelemetrySheetsSyncAdapter(Protocol):
     """Seam for syncing OBD trip/dashboard views and reading sheet previews."""
 
+    @property
+    def is_configured(self) -> bool: ...
+
+    @property
+    def spreadsheet_url(self) -> str: ...
+
     def sync_obd_views(
         self,
         overview: dict[str, Any],
@@ -504,6 +510,14 @@ class ObdTelemetrySheetsSyncAdapter(Protocol):
 
 class NoOpObdTelemetrySheetsSync:
     """Fallback adapter when Google Sheets is not configured."""
+
+    @property
+    def is_configured(self) -> bool:
+        return False
+
+    @property
+    def spreadsheet_url(self) -> str:
+        return ""
 
     def sync_obd_views(
         self,
@@ -550,6 +564,16 @@ class GoogleSheetsObdTelemetrySync:
         self._credentials_path = credentials_path
         self._trips_tab = trips_tab
         self._dashboard_tab = dashboard_tab
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self._spreadsheet_id and self._credentials_path)
+
+    @property
+    def spreadsheet_url(self) -> str:
+        if not self._spreadsheet_id:
+            return ""
+        return f"https://docs.google.com/spreadsheets/d/{self._spreadsheet_id}/edit"
 
     def _open_spreadsheet(self) -> Any:
         import gspread  # type: ignore[import-untyped]

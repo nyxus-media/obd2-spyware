@@ -587,6 +587,7 @@ class RefuelObdComparison(BaseModel):
     cost_delta_usd: float | None = None
     implied_calibration_factor: float | None = None
     coverage_status: str = "No OBD2"
+    distance_source: str = "none"
 
     @field_validator("refuel_timestamp", "window_start_utc")
     @classmethod
@@ -603,8 +604,14 @@ class OpenTankObdSummary(BaseModel):
     obd_raw_maf_gallons: float = 0.0
     obd_cal_maf_gallons: float = 0.0
     obd_mpg: float | None = None
+    distance_source: str = "none"
+    anchor_odometer_miles: float | None = None
+    latest_odometer_miles: float | None = None
+    unlogged_refuel_detected: bool = False
+    unlogged_refuel_utc: datetime | None = None
+    warning: str | None = None
 
-    @field_validator("since_refuel_utc")
+    @field_validator("since_refuel_utc", "unlogged_refuel_utc")
     @classmethod
     def _normalize_optional_since_dt(cls, value: datetime | None) -> datetime | None:
         return ensure_utc(value) if value is not None else None

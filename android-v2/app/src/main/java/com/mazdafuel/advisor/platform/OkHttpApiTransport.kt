@@ -2,6 +2,7 @@ package com.mazdafuel.advisor.platform
 
 import com.mazdafuel.advisor.core.ApiTransport
 import com.mazdafuel.advisor.core.BatchAck
+import com.mazdafuel.advisor.core.DashboardResponse
 import com.mazdafuel.advisor.core.EfficiencyResponse
 import com.mazdafuel.advisor.core.HealthResponse
 import com.mazdafuel.advisor.core.OfferEvalRequestDto
@@ -246,6 +247,9 @@ class OkHttpApiTransport(
 
     override suspend fun getRefuelSummary(): Result<RefuelSummaryResponseDto> =
         getJson("/api/v1/refuels/summary")
+
+    override suspend fun getDashboard(days: Int): Result<DashboardResponse> =
+        getJson("/api/v1/dashboard?days=$days")
 
     override suspend fun evaluate(request: OfferEvalRequestDto): OfferEvalResult? =
         withContext(Dispatchers.IO) {
