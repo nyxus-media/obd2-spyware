@@ -303,6 +303,16 @@ class FuelAdvisorStore:
                     PRIMARY KEY (lat_cell, lon_cell)
                 );
 
+                CREATE TABLE IF NOT EXISTS trip_place_cache (
+                    lat_cell INTEGER NOT NULL,
+                    lon_cell INTEGER NOT NULL,
+                    place_name TEXT NOT NULL,
+                    category TEXT,
+                    source TEXT NOT NULL DEFAULT 'nominatim_poi',
+                    fetched_at TEXT NOT NULL,
+                    PRIMARY KEY (lat_cell, lon_cell)
+                );
+
                 CREATE TABLE IF NOT EXISTS order_tags (
                     order_event_at TEXT PRIMARY KEY,
                     delivery_processed_at TEXT,
@@ -1696,6 +1706,51 @@ class FuelAdvisorStore:
                     result.source,
                     now_iso,
                 ),
+            )
+            self._conn.commit()
+
+    @staticmethod
+    def _place_cell(lat: float, lon: float) -> tuple[int, int]:
+        # ~22 m spatial grid (~0.0002 deg latitude) for POI / street-level trip destinations
+        return (round(lat * 5000), round(lon * 5000))
+
+    def get_cached_trip_place(self, lat: float, lon: float) -> str | None:
+        lat_cell, lon_cell = self._place_cell(lat, lon)
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT place_name
+                FROM trip_place_cache
+                WHERE lat_cell = ? AND lon_cell = ?
+                LIMIT 1
+                """,
+                (lat_cell, lon_cell),
+            ).fetchone()
+        return str(row["place_name"]) if row is not None and row["place_name"] else None
+
+    def upsert_cached_trip_place(
+        self,
+        lat: float,
+        lon: float,
+        place_name: str,
+        category: str | None = None,
+        source: str = "nominatim_poi",
+    ) -> None:
+        lat_cell, lon_cell = self._place_cell(lat, lon)
+        now_iso = _dt_to_iso(datetime.now(timezone.utc))
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO trip_place_cache (
+                    lat_cell, lon_cell, place_name, category, source, fetched_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(lat_cell, lon_cell) DO UPDATE SET
+                    place_name = excluded.place_name,
+                    category = excluded.category,
+                    source = excluded.source,
+                    fetched_at = excluded.fetched_at
+                """,
+                (lat_cell, lon_cell, place_name, category, source, now_iso),
             )
             self._conn.commit()
 

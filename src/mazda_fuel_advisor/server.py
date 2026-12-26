@@ -33,7 +33,9 @@ from mazda_fuel_advisor.db import FuelAdvisorStore
 from mazda_fuel_advisor.earnings_pipeline import resolve_hourly_time_value
 from mazda_fuel_advisor.enrichment import (
     ElevationProvider,
+    NominatimPlaceAdapter,
     OpenMeteoNwsWeatherAdapter,
+    PlaceProvider,
     UsgsEpqsElevationAdapter,
     WeatherProvider,
     enrich_recent_trips,
@@ -234,6 +236,7 @@ def create_app(
     refuel_sync: RefuelSyncAdapter | None = None,
     shift_end_provider: Callable[[datetime], datetime | None] | None = None,
     reverse_geocoder: ReverseGeocoder | None = None,
+    place_provider: PlaceProvider | None = None,
 ) -> FastAPI:
     """Create configured FastAPI application for telemetry ingestion."""
     app = FastAPI(title="obd2 spyware", version="0.3.0")
@@ -628,6 +631,7 @@ def create_app(
             elevation_provider=elev_adapter,
             weather_provider=wx_adapter,
             reverse_geocoder=reverse_geocoder,
+            place_provider=place_provider,
         )
         return res.model_dump(mode="json")
 
@@ -822,6 +826,7 @@ def main() -> None:
         refuel_sync=refuel_sync,
         shift_end_provider=shift_end_provider,
         reverse_geocoder=NominatimReverseGeocoderAdapter(),
+        place_provider=NominatimPlaceAdapter(),
     )
     try:
         uvicorn.run(app, host=settings.server_host, port=settings.server_port)

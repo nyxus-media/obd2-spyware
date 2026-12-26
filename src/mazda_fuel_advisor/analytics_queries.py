@@ -121,10 +121,14 @@ def _build_gps_destination_resolver(
     )
 
     def _resolve(lat: float, lon: float) -> str | None:
+        trip_place = store.get_cached_trip_place(lat, lon)
+        if trip_place:
+            return trip_place
+
         best_station: tuple[float, str] | None = None
         for st in cached_stations:
             dist = haversine_miles(lat, lon, st.lat, st.lon)
-            if dist <= 0.15 and (best_station is None or dist < best_station[0]):
+            if dist <= 0.10 and (best_station is None or dist < best_station[0]):
                 best_station = (dist, st.name)
         if best_station is not None:
             return best_station[1]

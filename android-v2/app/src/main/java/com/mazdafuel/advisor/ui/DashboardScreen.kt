@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -181,10 +182,12 @@ fun DashboardScreen(
             },
         )
 
-        // Variant A Segmented Sub-Tabs
+        // Variant A Segmented Sub-Tabs (fit-to-content width)
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             DashboardSubTab.entries.forEachIndexed { idx, tab ->
                 FilterChip(
@@ -194,10 +197,9 @@ fun DashboardScreen(
                         Text(
                             tab.label,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            softWrap = false,
                         )
                     },
-                    modifier = Modifier.weight(1f),
                 )
             }
         }

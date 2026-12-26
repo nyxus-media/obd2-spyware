@@ -330,3 +330,39 @@ async def test_per_cycle_weather_attaches_to_cycles_and_flows_into_health_report
         assert "10.0 °C" in sw_fb[0]["message"]
     finally:
         store_no_wx.close()
+
+
+def test_parse_nominatim_place_label_extracts_poi_retail_and_street_address() -> None:
+    from mazda_fuel_advisor.enrichment import parse_nominatim_place_label
+
+    dennys = {
+        "name": "Denny's",
+        "category": "amenity",
+        "type": "restaurant",
+        "address": {"amenity": "Denny's", "house_number": "10360", "road": "Patriot Highway", "city": "Fredericksburg"},
+    }
+    assert parse_nominatim_place_label(dennys) == ("Denny's", "amenity")
+
+    mazda = {
+        "name": "Safford Mazda of Fredericksburg",
+        "category": "shop",
+        "type": "car",
+        "address": {"shop": "Safford Mazda of Fredericksburg", "road": "Patriot Highway", "city": "Fredericksburg"},
+    }
+    assert parse_nominatim_place_label(mazda) == ("Safford Mazda of Fredericksburg", "shop")
+
+    central_park = {
+        "name": "",
+        "category": "amenity",
+        "type": "parking",
+        "address": {"road": "Trade Street", "retail": "Central Park", "suburb": "Celebrate Virginia", "city": "Fredericksburg"},
+    }
+    assert parse_nominatim_place_label(central_park) == ("Central Park", "amenity")
+
+    culpeper_home = {
+        "name": "",
+        "category": "building",
+        "type": "yes",
+        "address": {"house_number": "883", "road": "Woodcrest Loop", "neighbourhood": "Catalpa Hills", "city": "Culpeper"},
+    }
+    assert parse_nominatim_place_label(culpeper_home) == ("883 Woodcrest Loop, Culpeper", "building")

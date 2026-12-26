@@ -195,6 +195,14 @@ def test_dashboard_endpoint_requires_api_key_and_returns_all_four_sections(tmp_p
         assert trips2[0]["trip_category"] == "personal_errand"
         assert trips2[0]["destination"] == "Lee's Hill"
 
+        # Fine-grained trip_place_cache overrides coarse geocode_cache with actual POI ("Denny's")
+        store.upsert_cached_trip_place(38.2444, -77.4996, "Denny's", category="amenity")
+        resp3 = client.get("/api/v1/dashboard", headers={"X-API-Key": "dash-key"})
+        assert resp3.status_code == 200
+        trips3 = resp3.json()["recent_trips"]
+        assert trips3[0]["trip_category"] == "personal_errand"
+        assert trips3[0]["destination"] == "Denny's"
+
         rh = data["refuel_history"]
         assert rh["open_tank"]["distance_source"] == "obd_odometer"
         assert len(rh["recent_refuels"]) == 1
